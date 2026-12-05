@@ -29,6 +29,7 @@ Every key can be rebound in the settings window.
 
 [h2]Settings[/h2]
 Settings save as you change them. They are also kept in settings.ini in the mod's folder, with a comment above each option.
+To set a slider to an exact value, click the number next to it, type the value and press Enter. The left and right arrow keys move the last used slider by 1, or to the next step with Shift held.
 
 [h2]Notes[/h2]
 [list]

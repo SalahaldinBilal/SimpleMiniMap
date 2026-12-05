@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 
+use crate::host;
 use crate::ue::{self, Anchors, ChildSize, Function, LinearColor, Margin, Name, Obj, SlateColor, Text, Vec2};
 
 pub const VISIBLE: u8 = 0;
@@ -85,6 +86,8 @@ pub struct Widgets {
     layout_library: Obj,
     text_library: Obj,
     pub user_widget_class: Obj,
+    /// CommonUI's activatable widget with its ActivateWidget and DeactivateWidget, when the game has them.
+    activatable: Option<(Obj, Function, Function)>,
     pub canvas_class: Obj,
     pub border_class: Obj,
     pub button_class: Obj,
@@ -176,7 +179,15 @@ impl Widgets {
         let layout_library = ue::find("/Script/UMG.Default__WidgetLayoutLibrary")?;
         let text_library = ue::find("/Script/Engine.Default__KismetTextLibrary")?;
         let rendering = ue::find("/Script/Engine.Default__KismetRenderingLibrary")?;
+        let activatable = ue::find("/Script/CommonUI.CommonActivatableWidget").ok().and_then(|class| {
+            Some((
+                class,
+                Function::resolve(class, "ActivateWidget", &[]).ok()?,
+                Function::resolve(class, "DeactivateWidget", &[]).ok()?,
+            ))
+        });
         Ok(Self {
+            activatable,
             widget_tree_offset: ue::property_offset(user_widget_class, "WidgetTree")?,
             root_widget_offset: ue::property_offset(tree_class, "RootWidget")?,
             font_offset: ue::property_offset(text_class, "Font")?,
@@ -256,22 +267,50 @@ impl Widgets {
         })
     }
 
-    /// A plain user widget whose whole tree is a canvas of our own. Returns the widget, its tree and the canvas.
-    pub fn window(&mut self, world: Obj, controller: Obj) -> Result<(Obj, Obj, Obj), String> {
-        let class = self.user_widget_class;
-        let widget: *mut c_void = self
-            .create
-            .call(self.blueprint_library, |a| {
-                a.set_obj(0, Some(world));
-                a.set_obj(1, Some(class));
-                a.set_obj(2, Some(controller));
+    /// A user widget whose whole tree is a canvas of our own. Returns the widget, its tree and the canvas.
+    /// With `activatable` it is a CommonUI activatable widget when the game has them, see `activate`.
+    pub fn window(&mut self, world: Obj, controller: Obj, activatable: bool) -> Result<(Obj, Obj, Obj), String> {
+        let mut create = |class: Obj| {
+            let widget: *mut c_void = self
+                .create
+                .call(self.blueprint_library, |a| {
+                    a.set_obj(0, Some(world));
+                    a.set_obj(1, Some(class));
+                    a.set_obj(2, Some(controller));
+                })
+                .returned();
+            Obj::from_raw(widget)
+        };
+        let activatable_class = self.activatable.as_ref().map(|(class, ..)| *class).filter(|_| activatable);
+        let widget = activatable_class
+            .and_then(|class| {
+                let widget = create(class);
+                if widget.is_none() {
+                    host::warning("could not create a CommonUI activatable widget, using a plain one");
+                }
+                widget
             })
-            .returned();
-        let widget = Obj::from_raw(widget).ok_or("could not create a user widget")?;
+            .or_else(|| create(self.user_widget_class))
+            .ok_or("could not create a user widget")?;
         let tree = unsafe { widget.read_obj(self.widget_tree_offset) }.ok_or("widget has no WidgetTree")?;
         let root = ue::construct(self.canvas_class, tree)?;
         unsafe { tree.write(self.root_widget_offset, root.raw()) };
         Ok((widget, tree, root))
+    }
+
+    /// While active, a CommonUI activatable window on top takes the game's UI key actions (Enter opening chat
+    /// and the like) away from the HUD. Does nothing for plain widgets.
+    pub fn activate(&mut self, widget: Obj, active: bool) -> bool {
+        let Some((class, activate, deactivate)) = self.activatable.as_mut() else { return false };
+        if !ue::is_a(widget, *class) {
+            return false;
+        }
+        if active {
+            activate.call(widget, |_| {});
+        } else {
+            deactivate.call(widget, |_| {});
+        }
+        true
     }
 
     pub fn show_on_screen(&mut self, widget: Obj, z_order: i32) {
@@ -425,6 +464,8 @@ impl Widgets {
 
     pub fn button(&mut self, tree: Obj, color: LinearColor) -> Result<Obj, String> {
         let button = self.make(self.button_class, tree)?;
+        // Arrow keys would otherwise move focus onto a button, and Enter would then click it.
+        ue::set_bool_property(button, "IsFocusable", false);
         self.button_color.call(button, |a| a.set(0, color));
         Ok(button)
     }
@@ -483,6 +524,8 @@ impl Widgets {
     #[allow(clippy::too_many_arguments)]
     pub fn slider(&mut self, tree: Obj, min: f32, max: f32, step: f32, value: f32, bar: LinearColor, handle: LinearColor) -> Result<Obj, String> {
         let slider = self.make(self.slider_class, tree)?;
+        // A focused slider steps itself on arrow keys, on top of the menu's own fine tuning.
+        ue::set_bool_property(slider, "IsFocusable", false);
         self.slider_min.call(slider, |a| a.set(0, min));
         self.slider_max.call(slider, |a| a.set(0, max));
         self.slider_step.call(slider, |a| a.set(0, step));

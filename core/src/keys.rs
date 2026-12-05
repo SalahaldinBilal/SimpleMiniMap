@@ -4,6 +4,9 @@ use crate::settings::{KeyBind, MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_SHIFT};
 
 pub const ESCAPE: u8 = 0x1B;
 pub const ENTER: u8 = 0x0D;
+pub const BACKSPACE: u8 = 0x08;
+pub const LEFT: u8 = 0x25;
+pub const RIGHT: u8 = 0x27;
 
 const SHIFT: i32 = 0x10;
 const CONTROL: i32 = 0x11;
@@ -93,6 +96,19 @@ impl Keys {
     /// A plain key with no modifiers held.
     pub fn plain_pressed(&self, key: u8) -> bool {
         self.pressed.contains(&key) && self.modifiers == 0
+    }
+
+    /// The key went down this frame, whatever modifiers are held.
+    pub fn pressed(&self, key: u8) -> bool {
+        self.pressed.contains(&key)
+    }
+
+    pub fn held(&self, key: u8) -> bool {
+        self.was_down.get(&key).copied().unwrap_or(false)
+    }
+
+    pub fn modifiers(&self) -> u8 {
+        self.modifiers
     }
 
     /// The first new press this frame of a key in `allowed`, with the modifiers held, for rebinding.

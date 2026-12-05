@@ -1,11 +1,12 @@
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use crate::assets::{Assets, Load};
 use crate::host;
 use crate::keys::{self, Keys};
 use crate::settings::{
-    self, CATEGORIES, Corner, GROUPS, ICON_SCALE_RANGE, ICON_ZOOM_RANGE, LANDMARK_SCALE_RANGE, KeyBind, MEGAZOOM_RANGE, OPACITY_RANGE, PICKUPS_GROUP,
-    ROUNDNESS_RANGE, SIZE_RANGE, Settings, TerrainUse, ZOOM_RANGE,
+    self, CATEGORIES, Corner, GROUPS, ICON_SCALE_RANGE, ICON_ZOOM_RANGE, LANDMARK_SCALE_RANGE, KeyBind, MEGAZOOM_RANGE, MODIFIER_SHIFT, OPACITY_RANGE,
+    PICKUPS_GROUP, ROUNDNESS_RANGE, SIZE_RANGE, Settings, TerrainUse, ZOOM_RANGE,
 };
 use crate::ue::{LinearColor, Margin, Obj, Vec2, Weak};
 use crate::widgets::{self, CENTER, END, FILL, Place, START, Widgets, rgba};
@@ -33,6 +34,11 @@ const CONTROL_WIDTH: f32 = 380.0;
 const MUTED_ROW: f32 = 0.35;
 const INPUT_EVERY: Duration = Duration::from_millis(250);
 const CONFIRM_FOR: Duration = Duration::from_secs(3);
+const REPEAT_DELAY: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(40);
+const MAX_DIGITS: usize = 4;
+const DIGIT_KEYS: RangeInclusive<u8> = b'0'..=b'9';
+const NUMPAD_KEYS: RangeInclusive<u8> = 0x60..=0x69;
 const HANDLE: f64 = 18.0;
 const EDGE: f64 = 2.0;
 const Z_MENU: i32 = 50;
@@ -186,7 +192,7 @@ impl Number {
     }
 
     fn get(self, settings: &Settings) -> f32 {
-        (match self {
+        let value = match self {
             Number::Size => settings.size,
             Number::Opacity => settings.opacity * 100.0,
             Number::Zoom => settings.zoom_metres,
@@ -196,12 +202,29 @@ impl Number {
             Number::Megazoom => settings.megazoom_metres,
             Number::IconZoomStrength => settings.icon_zoom_strength * 100.0,
             Number::LandmarkScale => settings.landmark_scale * 100.0,
-        }) as f32
+        };
+        value.round() as f32
+    }
+
+    /// A dragged slider value rounded to the slider's step.
+    fn snap(self, value: f32) -> f32 {
+        let step = self.range().2;
+        (value / step).round() * step
+    }
+
+    /// One unit up or down, or with `coarse` to the next step of the slider.
+    fn nudge(self, value: f32, direction: f32, coarse: bool) -> f32 {
+        let step = self.range().2;
+        match (coarse, direction > 0.0) {
+            (false, _) => value + direction,
+            (true, true) => ((value / step).floor() + 1.0) * step,
+            (true, false) => ((value / step).ceil() - 1.0) * step,
+        }
     }
 
     fn set(self, settings: &mut Settings, value: f32) {
-        let step = self.range().2;
-        let value = f64::from((value / step).round() * step);
+        let (min, max, _) = self.range();
+        let value = f64::from(value.round().clamp(min, max));
         match self {
             Number::Size => settings.size = value,
             Number::Opacity => settings.opacity = value / 100.0,
@@ -280,7 +303,8 @@ struct Labeled {
 enum Kind {
     Switch { toggle: Toggle, off: Labeled, on: Labeled },
     Cycle { cycle: Cycle, left: Clickable, right: Clickable, text: Weak },
-    Slider { number: Number, slider: Weak, text: Weak, last: f32 },
+    /// `value` shows the number and is clicked to type one in.
+    Slider { number: Number, slider: Weak, value: Labeled, last: f32 },
     Group { group: usize, pill: Labeled, banner: Weak, edge: Weak, count: Weak, rows: Vec<Weak>, members: Vec<Toggle> },
     Key { action: KeyAction, button: Labeled },
     /// A one-off action, asked to be clicked twice so it is not done by accident.
@@ -320,6 +344,17 @@ struct Window {
     icons: Vec<(Weak, String)>,
     edit: Option<Edit>,
     next_input: Instant,
+    /// The slider last moved or clicked, which the arrow keys adjust.
+    active: Option<usize>,
+    /// Digits typed into the active slider's value box.
+    typing: Option<String>,
+    repeat: Option<(u8, Instant)>,
+    mouse_was_held: bool,
+    /// Updates run since the window was shown, counted until it is activated.
+    shown_for: u32,
+    activated: bool,
+    /// A game screen (chat, a game menu) opened over the window, which is hidden and leaves input alone until it closes.
+    stepped_aside: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -380,9 +415,19 @@ impl Menu {
         &mut self.w
     }
 
-    /// Whether every key should be watched, to capture a new binding.
+    /// Whether a binding is being captured or a number typed, so bound actions should not run.
     pub fn capturing_key(&self) -> bool {
-        self.window.as_ref().is_some_and(|window| window.listening.is_some())
+        self.window.as_ref().is_some_and(|window| window.listening.is_some() || window.typing.is_some())
+    }
+
+    /// Keys to watch while the window is open, on top of the bound ones.
+    pub fn watched_keys(&self) -> Vec<u8> {
+        let Some(window) = &self.window else { return Vec::new() };
+        let mut watched: Vec<u8> = DIGIT_KEYS.chain(NUMPAD_KEYS).chain([keys::BACKSPACE]).collect();
+        if window.listening.is_some() {
+            watched.extend(settings::bindable_keys());
+        }
+        watched
     }
 
     /// Opens or closes on the next update, where the player controller is at hand.
@@ -394,6 +439,9 @@ impl Menu {
     /// into the window until input is handed back, and removing the window first crashes the game.
     fn close(&mut self, controller: Obj) {
         let Some(window) = self.window.take() else { return };
+        if let Some(widget) = window.widget.get().filter(|_| window.activated) {
+            self.w.activate(widget, false);
+        }
         self.w.release_input(controller);
         if let Some(widget) = window.widget.get() {
             crate::ue::set_bool_property(widget, "bIsFocusable", false);
@@ -413,6 +461,7 @@ impl Menu {
     }
 
     /// Runs the menu for a frame. Returns true when it changed the settings.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         world: Obj,
@@ -421,9 +470,11 @@ impl Menu {
         keys: &Keys,
         assets: &mut Assets,
         content: &mut MenuContent<'_>,
+        screen_open: bool,
     ) -> bool {
         let mut outcome = Outcome::default();
-        if std::mem::take(&mut self.toggle_requested) {
+        let stepped_aside = self.window.as_ref().is_some_and(|window| window.stepped_aside);
+        if std::mem::take(&mut self.toggle_requested) && !stepped_aside {
             if self.window.is_some() {
                 self.close(controller);
                 return false;
@@ -444,6 +495,23 @@ impl Menu {
             self.w.release_input(controller);
             return false;
         };
+        if screen_open != window.stepped_aside {
+            self.step_aside(&mut window, widget, settings, screen_open);
+        }
+        if window.stepped_aside {
+            self.window = Some(window);
+            return false;
+        }
+        // Activated once it has been drawn: CommonUI picks the top window by the layer it last painted on.
+        if !window.activated {
+            window.shown_for += 1;
+            if window.shown_for > 2 {
+                if !self.w.activate(widget, true) {
+                    host::warning("settings menu is a plain widget, so the game's UI keys (Enter for chat) still reach the HUD");
+                }
+                window.activated = true;
+            }
+        }
         // Reapplying input takes focus back to the window, which drops a slider or drag the mouse is holding.
         if Instant::now() >= window.next_input && !keys.mouse_held() {
             window.next_input = Instant::now() + INPUT_EVERY;
@@ -480,12 +548,42 @@ impl Menu {
     fn update_window(&mut self, window: &mut Window, world: Obj, settings: &mut Settings, keys: &Keys, outcome: &mut Outcome) -> bool {
         let w = &mut self.w;
         let mut action = None;
-        if keys.plain_pressed(keys::ESCAPE) {
+        let mut changed = false;
+        let mouse_down = keys.mouse_held() && !window.mouse_was_held;
+        window.mouse_was_held = keys.mouse_held();
+        // What to do with the typed digits this frame: Some(true) applies them, Some(false) drops them.
+        let mut finish_typing = None;
+        if let Some(typed) = window.typing.as_mut() {
+            if keys.plain_pressed(keys::ESCAPE) {
+                finish_typing = Some(false);
+            } else if keys.plain_pressed(keys::ENTER) {
+                finish_typing = Some(true);
+            } else if keys.pressed(keys::BACKSPACE) {
+                typed.pop();
+                changed = true;
+            } else if let Some(digit) = typed_digit(keys).filter(|_| typed.len() < MAX_DIGITS) {
+                typed.push(digit);
+                changed = true;
+            }
+        } else if keys.plain_pressed(keys::ESCAPE) {
             action = Some(Action::Close);
         } else if keys.plain_pressed(KEY_E) {
             action = Some(Action::Edit);
         } else if keys.plain_pressed(KEY_R) {
             action = Some(Action::Reset);
+        } else if let Some(index) = window.active.filter(|&index| window.controls[index].tab == window.current) {
+            if let Some((direction, coarse)) = arrow_press(&mut window.repeat, keys)
+                && let Kind::Slider { number, slider, last, .. } = &mut window.controls[index].kind
+                && let Some(slider) = slider.get()
+            {
+                let value = number.nudge(number.get(settings), direction, coarse);
+                set_number(w, *number, settings, slider, last, value);
+                changed = true;
+            }
+        }
+        if let Some(apply) = finish_typing {
+            end_typing(w, window, settings, apply);
+            changed = true;
         }
         for (clickable, footer_action) in &mut window.footer {
             if clickable.clicked(w) {
@@ -499,7 +597,6 @@ impl Menu {
             }
         }
 
-        let mut changed = false;
         let current = window.current;
         let mut listen = None;
         let mut ran = None;
@@ -523,14 +620,32 @@ impl Menu {
                         changed = true;
                     }
                 }
-                Kind::Slider { number, slider, text, last } => {
+                Kind::Slider { number, slider, value, last } => {
                     let Some(slider) = slider.get() else { continue };
-                    let value = w.slider_value(slider);
-                    if (value - *last).abs() > 0.01 {
-                        *last = value;
-                        number.set(settings, value);
-                        if let Some(text) = text.get() {
-                            w.set_text(text, &number.format(value));
+                    let value_clicked = value.clickable.clicked(w);
+                    let typing_here = window.typing.is_some() && window.active == Some(index);
+                    // Clicking anywhere but this value box applies what was typed into it.
+                    if typing_here && (value_clicked || (mouse_down && !value.clickable.was_pressed)) {
+                        if let Some(typed) = window.typing.take().and_then(|typed| typed.parse::<f32>().ok()) {
+                            set_number(w, *number, settings, slider, last, typed);
+                        }
+                        changed = true;
+                    } else if value_clicked {
+                        window.active = Some(index);
+                        window.typing = Some(String::new());
+                        changed = true;
+                    }
+                    let dragged = w.slider_value(slider);
+                    if (dragged - *last).abs() > 0.01 {
+                        *last = dragged;
+                        let snapped = number.snap(dragged);
+                        number.set(settings, snapped);
+                        if let Some(text) = value.text.get() {
+                            w.set_text(text, &number.format(snapped));
+                        }
+                        if window.active != Some(index) {
+                            window.active = Some(index);
+                            changed = true;
                         }
                         outcome.changed = true;
                     }
@@ -584,6 +699,7 @@ impl Menu {
         match action {
             Some(Action::Close) => return true,
             Some(Action::Reset) => {
+                window.typing = None;
                 let defaults = Settings::default();
                 *settings = Settings {
                     toggle_keys: settings.toggle_keys.clone(),
@@ -611,15 +727,36 @@ impl Menu {
         false
     }
 
+    /// Hides the window and leaves input to a game screen that opened over it, or brings it back once that closes.
+    fn step_aside(&mut self, window: &mut Window, widget: Obj, settings: &Settings, aside: bool) {
+        window.stepped_aside = aside;
+        if aside {
+            window.typing = None;
+            window.listening = None;
+            window.repeat = None;
+            if window.activated {
+                self.w.activate(widget, false);
+                window.activated = false;
+            }
+            self.w.visibility(widget, widgets::COLLAPSED);
+            host::info("a game screen opened over the settings menu, hiding it until that closes");
+        } else {
+            self.w.visibility(widget, widgets::VISIBLE);
+            window.next_input = Instant::now();
+            window.shown_for = 0;
+            self.refresh(window, settings);
+        }
+    }
+
     fn sync_sliders(&mut self, window: &mut Window, settings: &Settings) {
         for control in &mut window.controls {
-            if let Kind::Slider { number, slider, text, last } = &mut control.kind {
+            if let Kind::Slider { number, slider, value: shown, last } = &mut control.kind {
                 let value = number.get(settings);
                 *last = value;
                 if let Some(slider) = slider.get() {
                     self.w.set_slider(slider, value);
                 }
-                if let Some(text) = text.get() {
+                if let Some(text) = shown.text.get() {
                     self.w.set_text(text, &number.format(value));
                 }
             }
@@ -666,7 +803,18 @@ impl Menu {
                         w.set_text(text, cycle.label(settings));
                     }
                 }
-                Kind::Slider { .. } => {}
+                Kind::Slider { number, value, .. } => {
+                    let active = window.active == Some(index);
+                    let typed = window.typing.as_ref().filter(|_| active);
+                    if let Some(text) = value.text.get() {
+                        let label = typed.map_or_else(|| number.format(number.get(settings)), |typed| format!("{typed}_"));
+                        w.set_text(text, &label);
+                        w.text_color(text, if typed.is_some() { ON_ACCENT } else if active { ACCENT } else { TEXT });
+                    }
+                    if let Some(button) = value.clickable.button.get() {
+                        w.button_color(button, if typed.is_some() { ACCENT } else { OFF });
+                    }
+                }
                 Kind::Group { group, pill, banner, edge, count, rows, members } => {
                     let on = settings.groups[*group];
                     paint_choice(w, pill, on);
@@ -729,7 +877,7 @@ impl Menu {
         content: &mut MenuContent,
     ) -> Result<Window, String> {
         let w = &mut self.w;
-        let (widget, tree, root) = w.window(world, controller)?;
+        let (widget, tree, root) = w.window(world, controller, true)?;
 
         let backdrop = w.border(tree, BACKDROP, Margin::default())?;
         w.canvas_fill(root, backdrop, 0)?;
@@ -757,6 +905,13 @@ impl Menu {
             icons: Vec::new(),
             edit: None,
             next_input: Instant::now(),
+            active: None,
+            typing: None,
+            repeat: None,
+            mouse_was_held: false,
+            shown_for: 0,
+            activated: false,
+            stepped_aside: false,
         };
 
         // Header: title and tabs.
@@ -978,6 +1133,56 @@ fn group_members(group: usize) -> impl Iterator<Item = usize> {
         .map(|(index, _)| index)
 }
 
+fn typed_digit(keys: &Keys) -> Option<char> {
+    let key = DIGIT_KEYS.chain(NUMPAD_KEYS).find(|&key| keys.pressed(key))?;
+    let digit = if NUMPAD_KEYS.contains(&key) { key - NUMPAD_KEYS.start() } else { key - DIGIT_KEYS.start() };
+    char::from_digit(u32::from(digit), 10)
+}
+
+/// Left or right this frame, with key repeat while held: the direction, and whether Shift asks for a whole step.
+fn arrow_press(repeat: &mut Option<(u8, Instant)>, keys: &Keys) -> Option<(f32, bool)> {
+    let now = Instant::now();
+    let key = if let Some(key) = [keys::LEFT, keys::RIGHT].into_iter().find(|&key| keys.pressed(key)) {
+        *repeat = Some((key, now + REPEAT_DELAY));
+        key
+    } else {
+        let (key, at) = (*repeat)?;
+        if !keys.held(key) {
+            *repeat = None;
+            return None;
+        }
+        if now < at {
+            return None;
+        }
+        *repeat = Some((key, now + REPEAT_EVERY));
+        key
+    };
+    let coarse = match keys.modifiers() {
+        0 => false,
+        MODIFIER_SHIFT => true,
+        _ => return None,
+    };
+    Some((if key == keys::RIGHT { 1.0 } else { -1.0 }, coarse))
+}
+
+fn set_number(w: &mut Widgets, number: Number, settings: &mut Settings, slider: Obj, last: &mut f32, value: f32) {
+    number.set(settings, value);
+    let value = number.get(settings);
+    w.set_slider(slider, value);
+    *last = value;
+}
+
+/// Leaves the typing box, setting its slider to the typed number when `apply` is true.
+fn end_typing(w: &mut Widgets, window: &mut Window, settings: &mut Settings, apply: bool) {
+    let Some(typed) = window.typing.take() else { return };
+    let (Some(index), true, Ok(value)) = (window.active, apply, typed.parse::<f32>()) else { return };
+    if let Kind::Slider { number, slider, last, .. } = &mut window.controls[index].kind
+        && let Some(slider) = slider.get()
+    {
+        set_number(w, *number, settings, slider, last, value);
+    }
+}
+
 fn paint_choice(w: &mut Widgets, choice: &Labeled, active: bool) {
     if let Some(button) = choice.clickable.button.get() {
         w.button_color(button, if active { ACCENT } else { OFF });
@@ -1088,12 +1293,11 @@ fn add_slider(
     let value = number.get(settings);
     let slider = w.slider(tree, min, max, step, value, OFF, ACCENT)?;
     w.hbox_add(control, slider, Place::fill().align(FILL, CENTER))?;
-    let text = w.text(tree, &number.format(value), 15, TEXT, true)?;
-    let sized = w.sized(tree, text, Some(70.0), None)?;
-    w.hbox_add(control, sized, Place::auto().pad(Margin { left: 12.0, ..Margin::default() }).align(END, CENTER))?;
+    let shown = labeled_button(w, tree, &number.format(value), 15, OFF, Some(80.0), Some(30.0))?;
+    w.hbox_add(control, shown.outer, Place::auto().pad(Margin { left: 12.0, ..Margin::default() }).align(END, CENTER))?;
     window.controls.push(Control {
         tab,
-        kind: Kind::Slider { number, slider: Weak::new(slider), text: Weak::new(text), last: value },
+        kind: Kind::Slider { number, slider: Weak::new(slider), value: shown.labeled(), last: value },
     });
     Ok(())
 }

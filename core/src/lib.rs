@@ -102,10 +102,8 @@ impl Core {
     fn handle_keys(keys: &mut keys::Keys, minimap: &mut Minimap) {
         let settings = minimap.settings();
         let mut watched: Vec<u8> = settings.bound_keys().collect();
-        watched.extend([keys::ESCAPE, keys::ENTER, b'E', b'R']);
-        if minimap.capturing_key() {
-            watched.extend(settings::bindable_keys());
-        }
+        watched.extend([keys::ESCAPE, keys::ENTER, b'E', b'R', keys::LEFT, keys::RIGHT]);
+        watched.extend(minimap.menu_keys());
         keys.poll(watched);
         if minimap.capturing_key() {
             return;

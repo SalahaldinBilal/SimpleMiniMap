@@ -1934,9 +1934,13 @@ impl Minimap {
         self.menu.toggle();
     }
 
-    /// Whether every key should be watched, to capture a new binding in the menu.
+    /// Whether the menu is taking key presses, so bound actions should not run.
     pub fn capturing_key(&self) -> bool {
         self.menu.capturing_key()
+    }
+
+    pub fn menu_keys(&self) -> Vec<u8> {
+        self.menu.watched_keys()
     }
 
     /// Picture for a marker category's row in the settings menu, from the first of its kinds that has one.
@@ -1973,7 +1977,7 @@ impl Minimap {
             category_widget: &mut category_widget,
             pickups: &pickups,
         };
-        if menu.update(player.world, player.controller, settings, keys, assets, &mut content) {
+        if menu.update(player.world, player.controller, settings, keys, assets, &mut content, player.screen_open) {
             self.apply_settings(&before, player.world);
         }
         if self.menu.take_command() == Some(Command::ClearTerrainCache) {

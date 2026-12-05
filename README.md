@@ -45,6 +45,8 @@ You can rebind every key in the settings window or in `settings.ini`.
 
 Most settings are in the window that Alt+J opens, and they save as you change them. They are also kept in `Mods\SimpleMiniMap\settings.ini`, which is written on first run with a comment above each option. Settings added in a new version are added to the file automatically.
 
+To set a slider to an exact value, click the number next to it, type the value and press Enter (Esc cancels). The left and right arrow keys move the last used slider by 1, or to the next step with Shift held.
+
 Some defaults worth knowing:
 
 - Rendered terrain is on in the overworld and in dungeons. Each one can be set to Off, On, or "When zoomed in close" (400 m or less across).
