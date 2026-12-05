@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-05
+
 - Slider values in the settings window can be typed in: click the number, type, and press Enter. The left and right arrow keys move the last used slider by 1, or to the next step with Shift held.
 - Fixed Enter opening the game's chat while the settings window was open, which locked up input until the game was restarted. If a game screen still opens over the settings window, the window now hides until it closes.
 
