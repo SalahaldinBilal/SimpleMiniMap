@@ -161,8 +161,74 @@ pub const MEGAZOOM_RANGE: (f64, f64) = (400.0, 4000.0);
 pub const ICON_ZOOM_RANGE: (f64, f64) = (0.1, 1.0);
 pub const LANDMARK_SCALE_RANGE: (f64, f64) = (0.5, 3.0);
 
+pub const KEEP_WITHIN_RANGE: (f64, f64) = (0.0, 3000.0);
+
+/// Marker types that can keep their size when zoomed out: settings key, label, and the marker kinds covered.
+pub const KEEP_SIZE_TYPES: [(&str, &str, &[u8]); 14] = [
+    ("FastTravel", "Fast travel", &[3]),
+    ("Bases", "Bases", &[4]),
+    ("OpenDungeons", "Open dungeons", &[9, 20]),
+    ("DungeonSpots", "Possible dungeon spots", &[]),
+    ("Towers", "Towers", &[11]),
+    ("Bosses", "Bosses", &[16, 17, 26]),
+    ("Quests", "Quests", &[21, 22]),
+    ("Warps", "Warps", &[24, 25]),
+    ("DeathDrops", "Death drops", &[12, 13]),
+    ("Effigies", "Effigies", &[206]),
+    ("Notes", "Notes", &[207]),
+    ("SkillFruitTrees", "Skill fruit trees", &[208]),
+    ("SupplyDrops", "Supply drops", &[19]),
+    ("TreasureMaps", "Treasure maps", &[23]),
+];
+/// Spots share their marker kind with open dungeons, so they are told apart by what is tracked.
+pub const DUNGEON_SPOTS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepSize {
+    pub keep: bool,
+    /// Metres from the player, 0 for any distance.
+    pub within: f64,
+    pub relative: bool,
+    /// How much of the shrinking is held back when `relative`, 0 to 1.
+    pub share: f64,
+}
+
+impl KeepSize {
+    const DEFAULT: KeepSize = KeepSize { keep: true, within: 0.0, relative: false, share: 0.5 };
+
+    /// How much of the shrinking is held back for a marker this far away: 1 keeps its size, 0 shrinks it like
+    /// any other icon.
+    pub fn share_at(self, metres: f64) -> f64 {
+        if !self.keep || (self.within > 0.0 && metres > self.within) {
+            0.0
+        } else if self.relative {
+            self.share
+        } else {
+            1.0
+        }
+    }
+
+    pub fn mode(self) -> &'static str {
+        if self.relative { "Relative" } else { "Fixed" }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split(',').map(str::trim);
+        Some(Self {
+            keep: parse_bool(parts.next()?)?,
+            within: parse_number(parts.next()?, KEEP_WITHIN_RANGE.0, KEEP_WITHIN_RANGE.1)?,
+            relative: match parts.next()?.to_ascii_lowercase().as_str() {
+                "relative" => true,
+                "fixed" => false,
+                _ => return None,
+            },
+            share: parse_number(parts.next()?, 0.0, 1.0)?,
+        })
+    }
+}
+
 /// Marker kinds that are places to find again (fast travel, bases, dungeons, towers, bosses, quests, warps).
-/// They keep their size when zoomed out, sit above other markers, and can get a backing.
+/// They sit above other markers, and can get a backing.
 pub const LANDMARK_KINDS: [u8; 12] = [3, 4, 9, 11, 16, 17, 20, 21, 22, 24, 25, 26];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +275,8 @@ pub struct Settings {
     pub megazoom_keys: Vec<KeyBind>,
     pub categories: Vec<bool>,
     pub groups: Vec<bool>,
+    /// One for each of `KEEP_SIZE_TYPES`.
+    pub keep_size: Vec<KeepSize>,
     /// Item pickups by static item id, in the order they were first seen.
     pub pickups: Vec<(String, bool)>,
 }
@@ -253,6 +321,13 @@ impl Default for Settings {
                 .map(|category| !CATEGORIES_OFF_BY_DEFAULT.contains(&category.key))
                 .collect(),
             groups: vec![true; GROUPS.len()],
+            keep_size: KEEP_SIZE_TYPES
+                .iter()
+                .map(|(key, ..)| match *key {
+                    "OpenDungeons" | "DungeonSpots" => KeepSize { relative: true, share: 0.6, ..KeepSize::DEFAULT },
+                    _ => KeepSize::DEFAULT,
+                })
+                .collect(),
             pickups: Vec::new(),
         }
     }
@@ -400,6 +475,10 @@ impl Settings {
                 Some(index) => parse_bool(value).map(|v| self.groups[index] = v).is_some(),
                 None => false,
             },
+            ("iconzoom", name) => match KEEP_SIZE_TYPES.iter().position(|(known, ..)| known.eq_ignore_ascii_case(name)) {
+                Some(index) => KeepSize::parse(value).map(|v| self.keep_size[index] = v).is_some(),
+                None => false,
+            },
             ("markers", name) => match CATEGORIES.iter().position(|category| category.key.eq_ignore_ascii_case(name)) {
                 Some(index) => parse_bool(value).map(|v| self.categories[index] = v).is_some(),
                 None => false,
@@ -441,7 +520,7 @@ impl Settings {
         let _ = writeln!(text, "; how strongly, 0.1 to 1.0 (1.0 shrinks them as much as the map)");
         let _ = writeln!(text, "IconZoomStrength = {}", self.icon_zoom_strength);
         let _ = writeln!(text, "; landmarks are fast travel points, bases, dungeons, towers, bosses, quests and warps");
-        let _ = writeln!(text, "; they never shrink when zoomed out. Their size, 0.5 to 3.0, on top of IconScale");
+        let _ = writeln!(text, "; their size, 0.5 to 3.0, on top of IconScale. It also covers the other types in [IconZoom]");
         let _ = writeln!(text, "LandmarkScale = {}", self.landmark_scale);
         let _ = writeln!(text, "; a dark round backing behind landmark icons");
         let _ = writeln!(text, "LandmarkBacking = {}", self.landmark_backing);
@@ -489,6 +568,14 @@ impl Settings {
         let _ = writeln!(text, "[Markers]");
         for (category, shown) in CATEGORIES.iter().zip(&self.categories) {
             let _ = writeln!(text, "{} = {shown}", category.key);
+        }
+        let _ = writeln!(text);
+        let _ = writeln!(text, "[IconZoom]");
+        let _ = writeln!(text, "; icons that can keep their size when you zoom out, while the rest shrink. Four values for each:");
+        let _ = writeln!(text, "; true or false, within how many metres of you (0 is any distance), Fixed or Relative,");
+        let _ = writeln!(text, "; and for Relative how much size is kept, 0.0 (shrinks like the rest) to 1.0 (same as Fixed)");
+        for ((key, ..), rule) in KEEP_SIZE_TYPES.iter().zip(&self.keep_size) {
+            let _ = writeln!(text, "{key} = {}, {:.0}, {}, {}", rule.keep, rule.within, rule.mode(), rule.share);
         }
         let _ = writeln!(text);
         let _ = writeln!(text, "[Pickups]");

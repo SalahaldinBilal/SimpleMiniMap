@@ -13,6 +13,7 @@ Made for Palworld v1.0.5 with the UE4SS build from the Palworld Steam Workshop (
 - Markers for chests, eggs, effigies, notes, junk, ore, skill fruit trees, lotuses, forage, fishing spots and items lying on the ground. Every type can be switched on or off.
 - Landmarks (fast travel points, bases, dungeons, towers, bosses, quests and warps) stay readable when zoomed out, and the nearest ones off the minimap are pinned to its edge. Death drops get a red ring and the same treatment.
 - Effigies, notes, skill fruit trees, supply drops and treasure maps sit on colored diamonds (gold, white, purple and teal), stay full size when zoomed out and are drawn above pals and other markers.
+- For each type that stays big when zoomed out, you can turn that off, limit it to a distance from you, or let it shrink partway.
 - Smooth zoom, icons that scale with zoom, a separate zoom for dungeons, and an optional auto zoom that widens the view while you move fast.
 - North-up or rotating with the camera, a view cone, any corner, any size, square to round.
 - Hides itself on game menus, during teleports and loading fades, and (optionally) inside your bases.

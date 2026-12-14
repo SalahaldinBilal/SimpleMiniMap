@@ -14,7 +14,7 @@ use crate::markers::Locations;
 use crate::menu::{Command, Menu, MenuContent};
 use crate::objects::{MapObject, MapObjects};
 use crate::profile;
-use crate::settings::{CATEGORIES, LANDMARK_KINDS, Settings, format_keys};
+use crate::settings::{CATEGORIES, DUNGEON_SPOTS, KEEP_SIZE_TYPES, LANDMARK_KINDS, Settings, format_keys};
 use crate::terrain::Terrain;
 use crate::widgets::{self, Widgets};
 use crate::ue::{self, Anchors, Function, LinearColor, Name, Obj, SoftObjectPtr, Vec2, Vec3, Weak};
@@ -86,10 +86,12 @@ const GAME_ICON_BACKING_SIZE: f64 = 1.15;
 const DIAMOND_SIZE: f64 = 1.75;
 const GAME_ICON_DIAMOND_SIZE: f64 = 1.4;
 // A dungeon's level, on a pill over the top edge of its disc.
-const TAG_SIZE: Vec2 = Vec2 { x: 16.0, y: 10.0 };
-const TAG_OFFSET: f64 = -12.0;
-const TAG_HOLDER_SIZE: f64 = 36.0;
-const TAG_TEXT_SIZE: f64 = 7.0;
+const TAG_SIZE: Vec2 = Vec2 { x: 20.0, y: 12.0 };
+const TAG_OFFSET: f64 = -14.0;
+const TAG_HOLDER_SIZE: f64 = 42.0;
+const TAG_TEXT_SIZE: f64 = 6.0;
+// The font's digits sit a little up and left in their line, measured from a screenshot.
+const TAG_TEXT_NUDGE: Vec2 = Vec2 { x: 0.15, y: 0.3 };
 // How far apart two markers for the same dungeon can be.
 const DUNGEON_MARKER_NEAR: f64 = 3_000.0;
 // The dungeon picture has no padding, so it is drawn smaller to match the game's icon widgets.
@@ -562,17 +564,18 @@ struct Visual {
     half_height: f64,
     /// Render scale before the zoom's share: the game's icon widgets are drawn shrunk, images at 1.
     base_scale: f64,
-    /// Landmarks and important markers keep their size when zoomed out.
-    full_size: bool,
+    /// For landmarks and important markers, how much of the shrinking when zoomed out is held back, 0 to 1.
+    keep: Option<f64>,
     /// The disc or diamond behind a landmark or important marker: its image and slot.
     backing: Option<(Weak, Weak)>,
     pending: Option<PendingTexture>,
 }
 
 impl Visual {
-    /// How much bigger than its setup this icon is drawn now. Landmarks never shrink with the zoom.
+    /// How much bigger than its setup this icon is drawn now.
     fn factor(&self, look: IconLook) -> f64 {
-        if self.full_size { look.zoom.max(1.0) * look.landmark } else { look.zoom }
+        let Some(keep) = self.keep else { return look.zoom };
+        (look.zoom + (1.0 - look.zoom).max(0.0) * keep) * look.landmark
     }
 }
 
@@ -639,7 +642,7 @@ impl Backing {
     }
 }
 
-/// Markers drawn above the rest, at full size when zoomed out, with a backing: landmarks and death drops on top,
+/// Markers drawn above the rest, which can keep their size when zoomed out, with a backing: landmarks and death drops on top,
 /// then effigies, notes, skill fruit trees, supply drops and treasure maps. Its backing and its layer.
 fn standing(view: &MarkerView) -> Option<(Backing, i32)> {
     let location = matches!(view.key, MarkerKey::Location(_));
@@ -654,6 +657,16 @@ fn standing(view: &MarkerView) -> Option<(Backing, i32)> {
         actors::SKILL_FRUIT => Some((Backing::SkillFruit, Z_IMPORTANT)),
         _ => None,
     }
+}
+
+/// How much of a standing marker's shrinking is held back, by its type's settings and its distance to the player.
+fn keep_share(view: &MarkerView, settings: &Settings, (px, py): (f64, f64)) -> Option<f64> {
+    let index = match standing(view)?.0 {
+        Backing::DungeonSpot => DUNGEON_SPOTS,
+        _ => KEEP_SIZE_TYPES.iter().position(|(_, _, kinds)| kinds.contains(&view.kind))?,
+    };
+    let (x, y) = view.world?;
+    Some(settings.keep_size[index].share_at((x - px).hypot(y - py) / 100.0))
 }
 
 struct Elevation {
@@ -1312,7 +1325,7 @@ fn create_visual(
                 game_icon: true,
                 half_height: size / 2.0,
                 base_scale: scale,
-                full_size: false,
+                keep: None,
                 backing: None,
                 pending: None,
             }))
@@ -1342,7 +1355,7 @@ fn create_visual(
                 game_icon: false,
                 half_height: size / 2.0,
                 base_scale: 1.0,
-                full_size: false,
+                keep: None,
                 backing: None,
                 pending: None,
             }))
@@ -1389,7 +1402,7 @@ fn create_visual(
                 game_icon: true,
                 half_height: size / 2.0,
                 base_scale: scale,
-                full_size: false,
+                keep: None,
                 backing: None,
                 pending: None,
             }))
@@ -1420,7 +1433,7 @@ fn badge_visual(
         game_icon: false,
         half_height: badge_size / 2.0,
         base_scale: 1.0,
-        full_size: false,
+        keep: None,
         backing: None,
         pending,
     };
@@ -1554,7 +1567,7 @@ fn make_level_tag(ui: &mut Ui, w: &mut Widgets, live: &Live, view: &MarkerView, 
     let size = (TAG_TEXT_SIZE * scale).round().max(1.0) as i32;
     let text = w.text(tree, &level.to_string(), size, widgets::rgba(1.0, 1.0, 1.0, 1.0), true).ok()?;
     let slot = w.canvas_add(holder, text, middle, 1).ok()?;
-    w.place(slot, offset, None);
+    w.place(slot, Vec2 { x: TAG_TEXT_NUDGE.x * scale, y: offset.y + TAG_TEXT_NUDGE.y * scale }, None);
 
     let extent = TAG_HOLDER_SIZE * scale;
     let slot = ui.add(layer, holder, Vec2::default(), Vec2 { x: extent, y: extent }, z + 1).ok()?;
@@ -1718,9 +1731,7 @@ fn cull_one(
                 if let (true, Some(widget)) = (live.icon_angle != 0.0, visual.widget.get()) {
                     ui.set_angle.call(widget, |a| a.set(0, live.icon_angle));
                 }
-                let standing = standing(view);
-                visual.full_size = standing.is_some();
-                if let Some((backing, z)) = standing.filter(|(backing, _)| backing.shown(context.settings)) {
+                if let Some((backing, z)) = standing(view).filter(|(backing, _)| backing.shown(context.settings)) {
                     visual.backing = make_backing(ui, live, view, context.settings, visual.game_icon, backing, z - 1);
                 }
                 view.visual = Some(visual);
@@ -1733,6 +1744,17 @@ fn cull_one(
                 return;
             }
         }
+    }
+
+    let keep = keep_share(view, context.settings, (px, py));
+    if target.is_some()
+        && let Some(visual) = view.visual.as_mut().filter(|visual| visual.keep != keep)
+    {
+        visual.keep = keep;
+        if let Some(elevation) = view.elevation.as_mut() {
+            elevation.placed = None;
+        }
+        scale_marker(ui, view, live.icon_look());
     }
 
     let handles = view
@@ -1883,8 +1905,8 @@ fn update_elevation(
         if live.icon_angle != 0.0 {
             ui.set_angle.call(image, |a| a.set(0, live.icon_angle));
         }
-        if live.icon_zoom != 1.0 {
-            let zoom = live.icon_zoom;
+        let zoom = view.visual.as_ref().map_or(live.icon_zoom, |visual| visual.factor(live.icon_look()));
+        if zoom != 1.0 {
             ui.set_render_scale.call(image, |a| a.set(0, Vec2 { x: zoom, y: zoom }));
         }
         view.elevation = Some(Elevation {
@@ -2151,7 +2173,11 @@ impl Minimap {
             }
             live.needs_cull = true;
         }
-        if settings.categories != before.categories || settings.groups != before.groups || settings.pickups != before.pickups {
+        if settings.categories != before.categories
+            || settings.groups != before.groups
+            || settings.pickups != before.pickups
+            || settings.keep_size != before.keep_size
+        {
             live.needs_cull = true;
         }
     }

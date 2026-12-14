@@ -5,7 +5,7 @@ use crate::assets::{Assets, Load};
 use crate::host;
 use crate::keys::{self, Keys};
 use crate::settings::{
-    self, CATEGORIES, Corner, GROUPS, ICON_SCALE_RANGE, ICON_ZOOM_RANGE, LANDMARK_SCALE_RANGE, KeyBind, MEGAZOOM_RANGE, MODIFIER_SHIFT, OPACITY_RANGE,
+    self, CATEGORIES, Corner, GROUPS, ICON_SCALE_RANGE, ICON_ZOOM_RANGE, KEEP_SIZE_TYPES, KEEP_WITHIN_RANGE, LANDMARK_SCALE_RANGE, KeyBind, MEGAZOOM_RANGE, MODIFIER_SHIFT, OPACITY_RANGE,
     PICKUPS_GROUP, ROUNDNESS_RANGE, SIZE_RANGE, Settings, TerrainUse, ZOOM_RANGE,
 };
 use crate::ue::{LinearColor, Margin, Obj, Vec2, Weak};
@@ -44,7 +44,9 @@ const EDGE: f64 = 2.0;
 const Z_MENU: i32 = 50;
 const KEY_E: u8 = b'E';
 const KEY_R: u8 = b'R';
-const TABS: [&str; 3] = ["Minimap", "Markers", "Keys"];
+const TABS: [&str; 4] = ["Minimap", "Markers", "Icon zoom", "Keys"];
+const ICON_ZOOM_TAB: usize = 2;
+const KEYS_TAB: usize = 3;
 
 #[derive(Clone, Copy)]
 enum Toggle {
@@ -63,6 +65,8 @@ enum Toggle {
     TerrainCache,
     Category(usize),
     Pickup(usize),
+    /// Index into `KEEP_SIZE_TYPES`, like every `Keep` setting here.
+    KeepSize(usize),
 }
 
 /// Where the Markers tab gets its pictures and its item pickup rows.
@@ -88,6 +92,8 @@ enum Number {
     Megazoom,
     IconZoomStrength,
     LandmarkScale,
+    KeepWithin(usize),
+    KeepShare(usize),
 }
 
 /// A setting picked from a short list with back and forward buttons.
@@ -96,6 +102,7 @@ enum Cycle {
     Corner,
     OverworldTerrain,
     DungeonTerrain,
+    KeepMode(usize),
 }
 
 impl Cycle {
@@ -109,14 +116,18 @@ impl Cycle {
             Cycle::OverworldTerrain => {
                 settings.overworld_terrain = next(&TerrainUse::ALL, settings.overworld_terrain, forward);
             }
-            Cycle::DungeonTerrain => settings.dungeon_terrain = next(&TerrainUse::ALL, settings.dungeon_terrain, forward),        }
+            Cycle::DungeonTerrain => settings.dungeon_terrain = next(&TerrainUse::ALL, settings.dungeon_terrain, forward),
+            Cycle::KeepMode(index) => settings.keep_size[index].relative = !settings.keep_size[index].relative,
+        }
     }
 
     fn label(self, settings: &Settings) -> &'static str {
         match self {
             Cycle::Corner => settings.corner.label(),
             Cycle::OverworldTerrain => settings.overworld_terrain.label(),
-            Cycle::DungeonTerrain => settings.dungeon_terrain.label(),        }
+            Cycle::DungeonTerrain => settings.dungeon_terrain.label(),
+            Cycle::KeepMode(index) => settings.keep_size[index].mode(),
+        }
     }
 }
 
@@ -147,6 +158,7 @@ impl Toggle {
             Toggle::TerrainCache => settings.terrain_cache,
             Toggle::Category(index) => settings.categories[index],
             Toggle::Pickup(index) => settings.pickups.get(index).is_some_and(|(_, shown)| *shown),
+            Toggle::KeepSize(index) => settings.keep_size[index].keep,
         }
     }
 
@@ -171,6 +183,7 @@ impl Toggle {
                     entry.1 = on;
                 }
             }
+            Toggle::KeepSize(index) => settings.keep_size[index].keep = on,
         }
     }
 }
@@ -187,6 +200,8 @@ impl Number {
             Number::Megazoom => (MEGAZOOM_RANGE.0, MEGAZOOM_RANGE.1, 50.0),
             Number::IconZoomStrength => (ICON_ZOOM_RANGE.0 * 100.0, ICON_ZOOM_RANGE.1 * 100.0, 5.0),
             Number::LandmarkScale => (LANDMARK_SCALE_RANGE.0 * 100.0, LANDMARK_SCALE_RANGE.1 * 100.0, 5.0),
+            Number::KeepWithin(_) => (KEEP_WITHIN_RANGE.0, KEEP_WITHIN_RANGE.1, 50.0),
+            Number::KeepShare(_) => (0.0, 100.0, 5.0),
         };
         (min as f32, max as f32, step as f32)
     }
@@ -202,6 +217,8 @@ impl Number {
             Number::Megazoom => settings.megazoom_metres,
             Number::IconZoomStrength => settings.icon_zoom_strength * 100.0,
             Number::LandmarkScale => settings.landmark_scale * 100.0,
+            Number::KeepWithin(index) => settings.keep_size[index].within,
+            Number::KeepShare(index) => settings.keep_size[index].share * 100.0,
         };
         value.round() as f32
     }
@@ -235,16 +252,22 @@ impl Number {
             Number::Megazoom => settings.megazoom_metres = value,
             Number::IconZoomStrength => settings.icon_zoom_strength = value / 100.0,
             Number::LandmarkScale => settings.landmark_scale = value / 100.0,
+            Number::KeepWithin(index) => settings.keep_size[index].within = value,
+            Number::KeepShare(index) => settings.keep_size[index].share = value / 100.0,
         }
     }
 
     fn format(self, value: f32) -> String {
         match self {
             Number::Size => format!("{value:.0}"),
-            Number::Opacity | Number::IconScale | Number::Roundness | Number::IconZoomStrength | Number::LandmarkScale => {
-                format!("{value:.0}%")
-            }
-            Number::Zoom | Number::DungeonZoom | Number::Megazoom => format!("{value:.0} m"),
+            Number::Opacity
+            | Number::IconScale
+            | Number::Roundness
+            | Number::IconZoomStrength
+            | Number::LandmarkScale
+            | Number::KeepShare(_) => format!("{value:.0}%"),
+            Number::KeepWithin(_) if value == 0.0 => "Always".to_string(),
+            Number::Zoom | Number::DungeonZoom | Number::Megazoom | Number::KeepWithin(_) => format!("{value:.0} m"),
         }
     }
 }
@@ -306,6 +329,8 @@ enum Kind {
     /// `value` shows the number and is clicked to type one in.
     Slider { number: Number, slider: Weak, value: Labeled, last: f32 },
     Group { group: usize, pill: Labeled, banner: Weak, edge: Weak, count: Weak, rows: Vec<Weak>, members: Vec<Toggle> },
+    /// A card of the Icon zoom tab. `share` is the row that only counts in Relative mode.
+    KeepCard { index: usize, open: bool, button: Labeled, banner: Weak, edge: Weak, items: Weak, share: Weak },
     Key { action: KeyAction, button: Labeled },
     /// A one-off action, asked to be clicked twice so it is not done by accident.
     Command { command: Command, button: Labeled, armed_until: Option<Instant> },
@@ -610,6 +635,10 @@ impl Menu {
                     let wanted = if turn_off { Some(false) } else if turn_on { Some(true) } else { None };
                     if let Some(wanted) = wanted.filter(|&wanted| wanted != toggle.get(settings)) {
                         toggle.set(settings, wanted);
+                        // This can hide the slider the arrow keys adjust.
+                        if matches!(toggle, Toggle::KeepSize(_)) {
+                            window.active = None;
+                        }
                         changed = true;
                     }
                 }
@@ -617,6 +646,9 @@ impl Menu {
                     let (back, forward) = (left.clicked(w), right.clicked(w));
                     if back || forward {
                         cycle.step(settings, forward);
+                        if matches!(cycle, Cycle::KeepMode(_)) {
+                            window.active = None;
+                        }
                         changed = true;
                     }
                 }
@@ -653,6 +685,13 @@ impl Menu {
                 Kind::Group { group, pill, .. } => {
                     if pill.clickable.clicked(w) {
                         settings.groups[*group] = !settings.groups[*group];
+                        changed = true;
+                    }
+                }
+                Kind::KeepCard { open, button, .. } => {
+                    if button.clickable.clicked(w) {
+                        *open = !*open;
+                        window.active = None;
                         changed = true;
                     }
                 }
@@ -821,12 +860,7 @@ impl Menu {
                     if let Some(text) = pill.text.get() {
                         w.set_text(text, if on { "ON" } else { "OFF" });
                     }
-                    if let Some(banner) = banner.get() {
-                        w.border_color(banner, if on { BANNER } else { BANNER_OFF });
-                    }
-                    if let Some(edge) = edge.get() {
-                        w.border_color(edge, if on { CARD_EDGE } else { CARD_EDGE_OFF });
-                    }
+                    paint_card(w, *banner, *edge, on);
                     let shown = members.iter().filter(|member| member.get(settings)).count();
                     if let Some(count) = count.get() {
                         let text = match (on, members.len()) {
@@ -838,6 +872,22 @@ impl Menu {
                     }
                     for row in rows.iter().filter_map(|row| row.get()) {
                         w.opacity(row, if on { 1.0 } else { MUTED_ROW });
+                    }
+                }
+                Kind::KeepCard { index, open, button, banner, edge, items, share } => {
+                    let rule = settings.keep_size[*index];
+                    paint_card(w, *banner, *edge, rule.keep);
+                    if let Some(text) = button.text.get() {
+                        w.set_text(text, if *open { "-" } else { "+" });
+                    }
+                    // Hidden, not collapsed, so OFF and ON stay where they are.
+                    if let Some(button) = button.clickable.button.get() {
+                        w.visibility(button, if rule.keep { widgets::VISIBLE } else { widgets::HIDDEN });
+                    }
+                    for (part, shown) in [(items, *open && rule.keep), (share, rule.relative)] {
+                        if let Some(part) = part.get() {
+                            w.visibility(part, if shown { widgets::SELF_HIT_TEST_INVISIBLE } else { widgets::COLLAPSED });
+                        }
                     }
                 }
                 Kind::Key { action, button } => {
@@ -974,8 +1024,17 @@ impl Menu {
             add_group(w, &mut window, tree, page, group, label, settings, content)?;
         }
 
+        // Icon zoom tab: one card per marker type.
+        let page = pages[ICON_ZOOM_TAB];
+        let note = "ON keeps an icon's size while the rest shrink as you zoom out, + shows more options.\nNeeds \"Scale icons with zoom\" in the Minimap tab.";
+        let note = w.text(tree, note, 12, DIM, false)?;
+        w.vbox_add(page, note, Place::auto())?;
+        for (index, (_, label, _)) in KEEP_SIZE_TYPES.iter().enumerate() {
+            add_keep_size(w, &mut window, tree, page, index, label, settings)?;
+        }
+
         // Keys tab.
-        let page = pages[2];
+        let page = pages[KEYS_TAB];
         add_key(w, &mut window, tree, page, "Show or hide the minimap", KeyAction::Toggle)?;
         add_key(w, &mut window, tree, page, "Zoom in", KeyAction::ZoomIn)?;
         add_key(w, &mut window, tree, page, "Zoom out", KeyAction::ZoomOut)?;
@@ -1192,6 +1251,15 @@ fn paint_choice(w: &mut Widgets, choice: &Labeled, active: bool) {
     }
 }
 
+fn paint_card(w: &mut Widgets, banner: Weak, edge: Weak, on: bool) {
+    if let Some(banner) = banner.get() {
+        w.border_color(banner, if on { BANNER } else { BANNER_OFF });
+    }
+    if let Some(edge) = edge.get() {
+        w.border_color(edge, if on { CARD_EDGE } else { CARD_EDGE_OFF });
+    }
+}
+
 /// A button holding a centred label, wrapped in a size box.
 struct LabeledButton {
     outer: Obj,
@@ -1253,16 +1321,22 @@ fn add_switch(
 ) -> Result<Obj, String> {
     let (icon, indent) = icon.map_or((None, 0.0), |(icon, indent)| (Some(icon), indent));
     let (row_border, control) = row(w, tree, page, label, icon, indent)?;
-    let off = labeled_button(w, tree, "OFF", 14, OFF, None, Some(30.0))?;
-    w.hbox_add(control, off.outer, Place::fill().pad(Margin { right: 6.0, ..Margin::default() }).align(FILL, CENTER))?;
-    let on = labeled_button(w, tree, "ON", 14, OFF, None, Some(30.0))?;
-    w.hbox_add(control, on.outer, Place::fill().align(FILL, CENTER))?;
-    window.controls.push(Control { tab, kind: Kind::Switch { toggle, off: off.labeled(), on: on.labeled() } });
+    add_off_on(w, window, tree, control, tab, toggle)?;
     Ok(row_border)
 }
 
-fn add_cycle(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, tab: usize, label: &str, cycle: Cycle) -> Result<(), String> {
-    let (_, control) = row(w, tree, page, label, None, 0.0)?;
+/// The OFF and ON buttons of a switch, sharing the width of `line`.
+fn add_off_on(w: &mut Widgets, window: &mut Window, tree: Obj, line: Obj, tab: usize, toggle: Toggle) -> Result<(), String> {
+    let off = labeled_button(w, tree, "OFF", 14, OFF, None, Some(30.0))?;
+    w.hbox_add(line, off.outer, Place::fill().pad(Margin { right: 6.0, ..Margin::default() }).align(FILL, CENTER))?;
+    let on = labeled_button(w, tree, "ON", 14, OFF, None, Some(30.0))?;
+    w.hbox_add(line, on.outer, Place::fill().align(FILL, CENTER))?;
+    window.controls.push(Control { tab, kind: Kind::Switch { toggle, off: off.labeled(), on: on.labeled() } });
+    Ok(())
+}
+
+fn add_cycle(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, tab: usize, label: &str, cycle: Cycle) -> Result<Obj, String> {
+    let (row_border, control) = row(w, tree, page, label, None, 0.0)?;
     let left = labeled_button(w, tree, "<", 16, OFF, Some(40.0), Some(30.0))?;
     w.hbox_add(control, left.outer, Place::auto().align(START, CENTER))?;
     let text = w.text(tree, "", 15, TEXT, true)?;
@@ -1274,7 +1348,7 @@ fn add_cycle(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, tab: us
         tab,
         kind: Kind::Cycle { cycle, left: Clickable::new(left.button), right: Clickable::new(right.button), text: Weak::new(text) },
     });
-    Ok(())
+    Ok(row_border)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1287,8 +1361,8 @@ fn add_slider(
     label: &str,
     number: Number,
     settings: &Settings,
-) -> Result<(), String> {
-    let (_, control) = row(w, tree, page, label, None, 0.0)?;
+) -> Result<Obj, String> {
+    let (row_border, control) = row(w, tree, page, label, None, 0.0)?;
     let (min, max, step) = number.range();
     let value = number.get(settings);
     let slider = w.slider(tree, min, max, step, value, OFF, ACCENT)?;
@@ -1299,7 +1373,7 @@ fn add_slider(
         tab,
         kind: Kind::Slider { number, slider: Weak::new(slider), value: shown.labeled(), last: value },
     });
-    Ok(())
+    Ok(row_border)
 }
 
 /// The picture slot of a marker row: an image that shows once its texture has loaded, else the game's own
@@ -1319,17 +1393,16 @@ fn row_icon(w: &mut Widgets, window: &mut Window, tree: Obj, widget: Option<Obj>
     Ok(image)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_group(
-    w: &mut Widgets,
-    window: &mut Window,
-    tree: Obj,
-    page: Obj,
-    group: usize,
-    label: &str,
-    settings: &Settings,
-    content: &mut MenuContent,
-) -> Result<(), String> {
+/// A titled card: `line` holds the title with room on its right, `items` the rows.
+struct Card {
+    edge: Obj,
+    banner: Obj,
+    line: Obj,
+    titles: Obj,
+    items: Obj,
+}
+
+fn add_card(w: &mut Widgets, tree: Obj, page: Obj, title: &str) -> Result<Card, String> {
     // The card's edge is a border one unit wider than its content.
     let edge = w.border(tree, CARD_EDGE, Margin::all(1.0))?;
     w.vbox_add(page, edge, Place::auto().pad(Margin { top: 14.0, ..Margin::default() }))?;
@@ -1342,15 +1415,59 @@ fn add_group(
     w.put(banner, line)?;
     let titles = w.make(w.vbox_class, tree)?;
     w.hbox_add(line, titles, Place::fill().align(FILL, CENTER))?;
-    let title = w.text(tree, &label.to_uppercase(), 17, TEXT, true)?;
+    let title = w.text(tree, &title.to_uppercase(), 17, TEXT, true)?;
     w.vbox_add(titles, title, Place::auto())?;
+
+    let items = w.make(w.vbox_class, tree)?;
+    w.vbox_add(card, items, Place::auto().pad(Margin { left: 20.0, top: 4.0, right: 8.0, bottom: 8.0 }))?;
+    Ok(Card { edge, banner, line, titles, items })
+}
+
+fn add_keep_size(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, index: usize, label: &str, settings: &Settings) -> Result<(), String> {
+    let Card { edge, banner, line, items, .. } = add_card(w, tree, page, label)?;
+    let tab = ICON_ZOOM_TAB;
+    let switch = w.make(w.hbox_class, tree)?;
+    let sized = w.sized(tree, switch, Some(200.0), Some(30.0))?;
+    w.hbox_add(line, sized, Place::auto().align(END, CENTER))?;
+    add_off_on(w, window, tree, switch, tab, Toggle::KeepSize(index))?;
+    let button = labeled_button(w, tree, "+", 16, OFF, Some(40.0), Some(30.0))?;
+    w.hbox_add(line, button.outer, Place::auto().pad(Margin { left: 12.0, ..Margin::default() }).align(END, CENTER))?;
+
+    add_slider(w, window, tree, items, tab, "Only within this distance of you", Number::KeepWithin(index), settings)?;
+    add_cycle(w, window, tree, items, tab, "Size mode", Cycle::KeepMode(index))?;
+    let share = add_slider(w, window, tree, items, tab, "How much size it keeps", Number::KeepShare(index), settings)?;
+    window.controls.push(Control {
+        tab,
+        kind: Kind::KeepCard {
+            index,
+            open: false,
+            button: button.labeled(),
+            banner: Weak::new(banner),
+            edge: Weak::new(edge),
+            items: Weak::new(items),
+            share: Weak::new(share),
+        },
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_group(
+    w: &mut Widgets,
+    window: &mut Window,
+    tree: Obj,
+    page: Obj,
+    group: usize,
+    label: &str,
+    settings: &Settings,
+    content: &mut MenuContent,
+) -> Result<(), String> {
+    let Card { edge, banner, line, titles, items } = add_card(w, tree, page, label)?;
     let count = w.text(tree, "", 12, DIM, false)?;
     w.vbox_add(titles, count, Place::auto())?;
     let pill = labeled_button(w, tree, "ON", 14, ACCENT, Some(96.0), Some(34.0))?;
     w.hbox_add(line, pill.outer, Place::auto().align(END, CENTER))?;
 
-    let items = w.make(w.vbox_class, tree)?;
-    w.vbox_add(card, items, Place::auto().pad(Margin { left: 20.0, top: 4.0, right: 8.0, bottom: 8.0 }))?;
     let mut rows = Vec::new();
     let mut members = Vec::new();
     if group == PICKUPS_GROUP {
@@ -1390,7 +1507,7 @@ fn add_key(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, label: &s
     let (_, control) = row(w, tree, page, label, None, 0.0)?;
     let button = labeled_button(w, tree, "", 14, OFF, None, Some(30.0))?;
     w.hbox_add(control, button.outer, Place::fill().align(FILL, CENTER))?;
-    window.controls.push(Control { tab: 2, kind: Kind::Key { action, button: button.labeled() } });
+    window.controls.push(Control { tab: KEYS_TAB, kind: Kind::Key { action, button: button.labeled() } });
     Ok(())
 }
 

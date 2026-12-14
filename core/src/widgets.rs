@@ -105,6 +105,7 @@ pub struct Widgets {
     font_offset: usize,
     font_size_offset: usize,
     typeface_offset: usize,
+    shadow_offset: usize,
     bold: Name,
     create: Function,
     add_to_viewport: Function,
@@ -193,6 +194,7 @@ impl Widgets {
             font_offset: ue::property_offset(text_class, "Font")?,
             font_size_offset: ue::property_offset(font_info, "Size")?,
             typeface_offset: ue::property_offset(font_info, "TypefaceFontName")?,
+            shadow_offset: ue::property_offset(text_class, "ShadowOffset")?,
             bold: Name::new("Bold"),
             create: Function::resolve(blueprint_library, "Create", &["WorldContextObject", "WidgetType", "OwningPlayer"])?,
             add_to_viewport: Function::resolve(user_widget_class, "AddToViewport", &["ZOrder"])?,
@@ -487,6 +489,8 @@ impl Widgets {
         let block = self.make(self.text_class, tree)?;
         unsafe {
             block.write(self.font_offset + self.font_size_offset, size);
+            // The default offset counts towards the text's size even with no shadow, which puts it off center.
+            block.write(self.shadow_offset, Vec2::default());
             if bold {
                 block.write(self.font_offset + self.typeface_offset, self.bold);
             }

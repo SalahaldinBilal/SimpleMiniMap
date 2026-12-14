@@ -175,7 +175,7 @@ pub fn tag_png(aspect: f64) -> Option<Vec<u8>> {
     let half_width = f64::from(width) / 2.0;
     let image = RgbaImage::from_fn(width, BACKING_PIXELS, |x, y| {
         let past_middle = ((f64::from(x) + 0.5 - half_width).abs() - (half_width - half)).max(0.0);
-        backing_pixel(past_middle.hypot(f64::from(y) + 0.5 - half) / half, RIM, 0.13, 235.0)
+        backing_pixel(past_middle.hypot(f64::from(y) + 0.5 - half) / half, RIM, 0.09, 235.0)
     });
     encode(&image)
 }
