@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-15
+
 - Dungeons near you show on the minimap: blue with the dungeon's level for open ones, gray for places where one can open. Before, they were missing almost all the time.
 - New Icon zoom tab in the settings window for the icons that stay big when you zoom out, like fast travel points, bosses and effigies. For each type you can turn that off, limit it to a distance from you, or let the icon shrink partway.
 
