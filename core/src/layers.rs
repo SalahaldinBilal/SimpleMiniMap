@@ -155,7 +155,6 @@ pub enum BackingShape {
 /// A soft dark disc or diamond with a thin edge in `rim` (sRGB and alpha), drawn behind important icons so they
 /// stand out on any ground and their kind reads at a glance.
 pub fn backing_png(shape: BackingShape, rim: [f64; 4]) -> Option<Vec<u8>> {
-    const DARK: [f64; 3] = [22.0, 26.0, 32.0];
     let half = f64::from(BACKING_PIXELS) / 2.0;
     let image = RgbaImage::from_fn(BACKING_PIXELS, BACKING_PIXELS, |x, y| {
         let (dx, dy) = (f64::from(x) + 0.5 - half, f64::from(y) + 0.5 - half);
@@ -163,13 +162,32 @@ pub fn backing_png(shape: BackingShape, rim: [f64; 4]) -> Option<Vec<u8>> {
             BackingShape::Disc => dx.hypot(dy),
             BackingShape::Diamond => dx.abs() + dy.abs(),
         } / half;
-        let fill = ((1.0 - r) / 0.14).clamp(0.0, 1.0);
-        let edge = (1.0 - ((r - 0.86).abs() / 0.05)).clamp(0.0, 1.0);
-        let channel = |index: usize| (DARK[index] + (rim[index] - DARK[index]) * edge) as u8;
-        let alpha = (fill * 200.0).max(edge * rim[3]);
-        Rgba([channel(0), channel(1), channel(2), alpha as u8])
+        backing_pixel(r, rim, 0.05, 200.0)
     });
     encode(&image)
+}
+
+/// The dark pill a marker's level is written on, `aspect` times as wide as it is high.
+pub fn tag_png(aspect: f64) -> Option<Vec<u8>> {
+    const RIM: [f64; 4] = [232.0, 236.0, 242.0, 190.0];
+    let half = f64::from(BACKING_PIXELS) / 2.0;
+    let width = (f64::from(BACKING_PIXELS) * aspect).round() as u32;
+    let half_width = f64::from(width) / 2.0;
+    let image = RgbaImage::from_fn(width, BACKING_PIXELS, |x, y| {
+        let past_middle = ((f64::from(x) + 0.5 - half_width).abs() - (half_width - half)).max(0.0);
+        backing_pixel(past_middle.hypot(f64::from(y) + 0.5 - half) / half, RIM, 0.13, 235.0)
+    });
+    encode(&image)
+}
+
+/// `r` runs from 0 in the middle to 1 at the outline. `edge_width` is a fraction of that too.
+fn backing_pixel(r: f64, rim: [f64; 4], edge_width: f64, opacity: f64) -> Rgba<u8> {
+    const DARK: [f64; 3] = [22.0, 26.0, 32.0];
+    let fill = ((1.0 - r) / 0.14).clamp(0.0, 1.0);
+    let edge = (1.0 - ((r - 0.86).abs() / edge_width)).clamp(0.0, 1.0);
+    let channel = |index: usize| (DARK[index] + (rim[index] - DARK[index]) * edge) as u8;
+    let alpha = (fill * opacity).max(edge * rim[3]);
+    Rgba([channel(0), channel(1), channel(2), alpha as u8])
 }
 
 /// A small light triangle pointing up with a dark outline, for edge pins.

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+use crate::host;
 use crate::icons::IconTable;
 use crate::ue::{self, Function, Name, Obj, Vec3, Weak};
 
@@ -21,6 +22,8 @@ pub const JUNK: u8 = 212;
 pub const FISHING: u8 = 213;
 pub const SHINY_PAL: u8 = 214;
 pub const ITEM_PICKUP: u8 = 215;
+// EPalLocationType's PointDungeonPortal: the game has the type and its icon, but rarely lists any entrance.
+pub const DUNGEON: u8 = 9;
 
 const ITEM_ICONS: &str = "/Game/Others/InventoryItemIcon/Texture/";
 const UI_ICONS: &str = "/Game/Pal/Texture/UI/InGame/";
@@ -53,6 +56,10 @@ pub enum Base {
     Resource,
     FruitTree,
     FishingSpot,
+    /// The entrance of a dungeon that is open now.
+    Dungeon,
+    /// A place where a dungeon can open.
+    DungeonSpot,
     Rock,
 }
 
@@ -78,7 +85,7 @@ pub struct Described {
 /// Native classes whose actors become markers. Blueprint subclasses inherit from these.
 pub struct ActorClasses {
     player_character: Obj,
-    bases: [(Obj, Base); 9],
+    bases: [(Obj, Base); 11],
 }
 
 impl ActorClasses {
@@ -94,6 +101,8 @@ impl ActorClasses {
                 (ue::find("/Script/Pal.PalMapObjectSpawnerSimple")?, Base::Resource),
                 (ue::find("/Script/Pal.PalMapObjectSpawnerMultiItem")?, Base::FruitTree),
                 (ue::find("/Script/Pal.PalFishingSpotArea")?, Base::FishingSpot),
+                (ue::find("/Script/Pal.PalDungeonEntrance")?, Base::Dungeon),
+                (ue::find("/Script/Pal.PalDungeonPointMarker")?, Base::DungeonSpot),
                 // Last: treasure boxes, eggs and buildings are map objects too.
                 (ue::find("/Script/Pal.PalMapObject")?, Base::Rock),
             ],
@@ -113,9 +122,27 @@ impl ActorClasses {
     }
 }
 
+struct DungeonLevel {
+    instance: Function,
+    level: Function,
+}
+
+impl DungeonLevel {
+    fn resolve() -> Result<Self, String> {
+        let entrance = ue::find("/Script/Pal.PalDungeonEntrance")?;
+        let instance = ue::find("/Script/Pal.PalDungeonInstanceModel")?;
+        Ok(Self {
+            instance: Function::resolve(entrance, "TryGetDungeonInstanceModel", &["OutModel"])?,
+            level: Function::resolve(instance, "GetLevel", &[])?,
+        })
+    }
+}
+
 /// Answers questions about world actors through the game's own helper functions.
 pub struct ActorInspector {
     classes: ActorClasses,
+    boss_room_entrance: Obj,
+    dungeon_level: Option<DungeonLevel>,
     utility: Obj,
     location: Function,
     is_pal_monster: Function,
@@ -165,6 +192,10 @@ impl ActorInspector {
             pool_spawned_offset: pool_offset + ue::property_offset(pool_state, "bSpawnedInWorld")?,
             pool_revision_offset: pool_offset + ue::property_offset(pool_state, "Revision")?,
             classes: ActorClasses::resolve()?,
+            boss_room_entrance: ue::find("/Script/Pal.PalDungeonFixedEntrance")?,
+            dungeon_level: DungeonLevel::resolve()
+                .inspect_err(|reason| host::warning(&format!("dungeon levels unavailable: {reason}")))
+                .ok(),
             location: Function::resolve(actor, "K2_GetActorLocation", &[])?,
             is_pal_monster: Function::resolve(utility, "IsPalMonster", &["Actor"])?,
             is_otomo: Function::resolve(utility, "IsOtomo", &["Actor"])?,
@@ -188,15 +219,24 @@ impl ActorInspector {
         })
     }
 
-    /// Whether an actor of this base is worth tracking at all. Plain stone or wood spawners and
-    /// the fruit hanging on skill fruit trees are not.
+    /// Whether an actor of this base is worth tracking at all. Plain stone or wood spawners,
+    /// the fruit hanging on skill fruit trees and the entrances of single boss rooms are not.
     pub fn wanted(&mut self, actor: Obj, base: Base) -> bool {
         match base {
             Base::Resource => self.kind_by_class(actor, &SPAWNER_KINDS, None).is_some(),
             Base::Chest => self.kind_by_class(actor, &TREASURE_KINDS, Some(CHEST)).is_some(),
             Base::Rock => ue::is_a(actor, self.weak_point_ore) || self.kind_by_class(actor, &ROCK_KINDS, None).is_some(),
+            Base::Dungeon => !ue::is_a(actor, self.boss_room_entrance),
             _ => true,
         }
+    }
+
+    /// `None` while the entrance has no dungeon behind it, or its data has not arrived yet.
+    pub fn dungeon_level(&mut self, entrance: Obj) -> Option<i32> {
+        let read = self.dungeon_level.as_mut()?;
+        let instance: *mut c_void = read.instance.call(entrance, |_| {}).param(0);
+        let level: i32 = read.level.call(Obj::from_raw(instance)?, |_| {}).returned();
+        (level > 0).then_some(level)
     }
 
     /// Mined rocks are not destroyed: the game parks them in a pool, without a model, for reuse.
@@ -257,7 +297,7 @@ impl ActorInspector {
             Base::Chest => !self.opened(actor),
             Base::FishingSpot => self.fish_gone.call(actor, |_| {}).returned::<u8>() == 0,
             Base::Rock => self.rock_in_world(actor),
-            Base::Egg | Base::Resource | Base::FruitTree => true,
+            Base::Egg | Base::Resource | Base::FruitTree | Base::Dungeon | Base::DungeonSpot => true,
         }
     }
 
@@ -279,6 +319,16 @@ impl ActorInspector {
             },
             Base::FruitTree => Described::icon(SKILL_FRUIT),
             Base::FishingSpot => Described::icon(FISHING),
+            Base::Dungeon | Base::DungeonSpot => {
+                let class = actor.class().map(Obj::name).unwrap_or_default();
+                host::info(&if base == Base::Dungeon {
+                    format!("dungeon entrance {class}, level {:?}", self.dungeon_level(actor))
+                } else {
+                    format!("dungeon spot {class}")
+                });
+                let icon = icons.and_then(|icons| icons.for_kind(DUNGEON));
+                Described { kind: DUNGEON, look: icon.map_or(ActorLook::Hidden, |path| ActorLook::Texture(path.to_owned())) }
+            }
             Base::Rock => {
                 let look = match self.map_object_id(actor) {
                     None => ActorLook::NotYet,

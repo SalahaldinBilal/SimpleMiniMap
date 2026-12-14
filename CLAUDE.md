@@ -68,6 +68,7 @@ Changing the host interface: `SMM_HOST_API_VERSION` in `smm_host.h` and `API_VER
 - Rotation: the minimap's layer turns, icons counter-turn. Offsets drawn next to an icon (chevrons) must be turned by the icons' counter-turn too.
 - Dungeons can sit inside the main map region, under the overworld (one was 390 m below sea level). Detect them with `IsInsideStage`, and inside a stage only show markers within 50 m of the player's height.
 - The game's icon widgets need their state set after `Setup`: `SetEnable(IsEnableFastTravel)` on teleporters and bases, `UpdateIcon` on towers, `UpdateBossIconState` on bosses. Refreshed once a second while shown.
+- The game's location list normally has no dungeon entrances (type 9), so `PalDungeonEntrance` actors are tracked instead, which only exist near the player. `PalDungeonFixedEntrance`, a subclass, is left out: those are single boss rooms. The level comes from `TryGetDungeonInstanceModel` and `GetLevel`. Entrances only exist for open dungeons. `PalDungeonPointMarker` actors are the places one can open, drawn gray unless an entrance is within 30 m.
 - A player character within 4 m of the player is the local player (riding and gliding can make your character a different actor from the pawn).
 
 ## Rendered terrain (`terrain.rs`)

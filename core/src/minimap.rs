@@ -85,6 +85,17 @@ const BACKING_SIZE: f64 = 1.45;
 const GAME_ICON_BACKING_SIZE: f64 = 1.15;
 const DIAMOND_SIZE: f64 = 1.75;
 const GAME_ICON_DIAMOND_SIZE: f64 = 1.4;
+// A dungeon's level, on a pill over the top edge of its disc.
+const TAG_SIZE: Vec2 = Vec2 { x: 16.0, y: 10.0 };
+const TAG_OFFSET: f64 = -12.0;
+const TAG_HOLDER_SIZE: f64 = 36.0;
+const TAG_TEXT_SIZE: f64 = 7.0;
+// How far apart two markers for the same dungeon can be.
+const DUNGEON_MARKER_NEAR: f64 = 3_000.0;
+// The dungeon picture has no padding, so it is drawn smaller to match the game's icon widgets.
+const DUNGEON_ICON_SHARE: f64 = GAME_ICON_BACKING_SIZE / BACKING_SIZE;
+const OPEN_DUNGEON_TINT: LinearColor = LinearColor { r: 0.1, g: 0.42, b: 1.0, a: 1.0 };
+const DUNGEON_SPOT_TINT: LinearColor = LinearColor { r: 0.28, g: 0.28, b: 0.3, a: 0.85 };
 const DEATH_DROPS: [u8; 2] = [12, 13];
 const SUPPLY_DROP: u8 = 19;
 const TREASURE_MAP: u8 = 23;
@@ -202,6 +213,7 @@ struct Ui {
     slot_auto_size: Function,
     slot_z_order: Function,
     image_texture: Function,
+    image_color: Function,
     icon_hidden: Function,
     world_map_data: Function,
     current_render_target: Function,
@@ -275,6 +287,7 @@ impl Ui {
             slot_auto_size: Function::resolve(slot_class, "SetAutoSize", &["InbAutoSize"])?,
             slot_z_order: Function::resolve(slot_class, "SetZOrder", &["InZOrder"])?,
             image_texture: Function::resolve(image_class, "SetBrushFromTexture", &["Texture", "bMatchSize"])?,
+            image_color: Function::resolve(image_class, "SetColorAndOpacity", &["InColorAndOpacity"])?,
             icon_hidden: Function::resolve(map_icon_class, "IsActiveAnyHideFlag", &[])?,
             world_map_data: Function::resolve(utility, "GetLocalWorldMapData", &["WorldContextObject"])?,
             current_render_target: Function::resolve(world_map_data_class, "GetCurrentRenderTarget", &[])?,
@@ -569,6 +582,8 @@ impl Visual {
 enum Backing {
     Landmark,
     DeathDrop,
+    Dungeon,
+    DungeonSpot,
     Effigy,
     Note,
     SkillFruit,
@@ -576,11 +591,20 @@ enum Backing {
 }
 
 impl Backing {
-    const ALL: [Backing; 6] = [Backing::Landmark, Backing::DeathDrop, Backing::Effigy, Backing::Note, Backing::SkillFruit, Backing::Supply];
+    const ALL: [Backing; 8] = [
+        Backing::Landmark,
+        Backing::DeathDrop,
+        Backing::Dungeon,
+        Backing::DungeonSpot,
+        Backing::Effigy,
+        Backing::Note,
+        Backing::SkillFruit,
+        Backing::Supply,
+    ];
 
     fn shape(self) -> BackingShape {
         match self {
-            Backing::Landmark | Backing::DeathDrop => BackingShape::Disc,
+            Backing::Landmark | Backing::DeathDrop | Backing::Dungeon | Backing::DungeonSpot => BackingShape::Disc,
             _ => BackingShape::Diamond,
         }
     }
@@ -590,6 +614,8 @@ impl Backing {
         match self {
             Backing::Landmark => [232.0, 236.0, 242.0, 140.0],
             Backing::DeathDrop => [235.0, 70.0, 60.0, 255.0],
+            Backing::Dungeon => [80.0, 165.0, 255.0, 255.0],
+            Backing::DungeonSpot => [150.0, 155.0, 162.0, 140.0],
             Backing::Effigy => [245.0, 195.0, 70.0, 255.0],
             Backing::Note => [240.0, 240.0, 240.0, 255.0],
             Backing::SkillFruit => [190.0, 110.0, 240.0, 255.0],
@@ -598,7 +624,8 @@ impl Backing {
     }
 
     fn size(self, game_icon: bool) -> f64 {
-        match (self.shape(), game_icon) {
+        let game_sized = game_icon || matches!(self, Backing::Dungeon | Backing::DungeonSpot);
+        match (self.shape(), game_sized) {
             (BackingShape::Disc, false) => BACKING_SIZE,
             (BackingShape::Disc, true) => GAME_ICON_BACKING_SIZE,
             (BackingShape::Diamond, false) => DIAMOND_SIZE,
@@ -617,6 +644,8 @@ impl Backing {
 fn standing(view: &MarkerView) -> Option<(Backing, i32)> {
     let location = matches!(view.key, MarkerKey::Location(_));
     match view.kind {
+        _ if view.actor_base == Some(Base::Dungeon) => Some((Backing::Dungeon, Z_LANDMARK)),
+        _ if view.actor_base == Some(Base::DungeonSpot) => Some((Backing::DungeonSpot, Z_IMPORTANT)),
         kind if location && DEATH_DROPS.contains(&kind) => Some((Backing::DeathDrop, Z_LANDMARK)),
         _ if is_landmark(view) => Some((Backing::Landmark, Z_LANDMARK)),
         SUPPLY_DROP | TREASURE_MAP if location => Some((Backing::Supply, Z_IMPORTANT)),
@@ -643,6 +672,14 @@ struct IconLook {
     landmark: f64,
 }
 
+/// A dungeon's level over the top edge of its icon. The holder is centered on the icon, so scaling and turning
+/// it like the icon keeps the tag in place.
+struct LevelTag {
+    holder: Weak,
+    slot: Weak,
+    level: i32,
+}
+
 /// Places to find again, from the game's own location list: not pals, items or other world actors.
 fn is_landmark(view: &MarkerView) -> bool {
     matches!(view.key, MarkerKey::Location(_) | MarkerKey::Boss(_)) && LANDMARK_KINDS.contains(&view.kind)
@@ -663,6 +700,7 @@ struct MarkerView {
     pickup: Option<String>,
     visual: Option<Visual>,
     elevation: Option<Elevation>,
+    tag: Option<LevelTag>,
     failed: bool,
     shown: bool,
     placed: Option<Vec2>,
@@ -684,6 +722,7 @@ impl MarkerView {
             pickup: None,
             visual: None,
             elevation: None,
+            tag: None,
             failed: false,
             shown: false,
             placed: None,
@@ -711,8 +750,19 @@ impl MarkerView {
         if let Some(widget) = self.elevation.take().and_then(|elevation| elevation.widget.get()) {
             ui.remove_from_parent.call(widget, |_| {});
         }
+        self.drop_tag(ui);
         self.shown = false;
         self.placed = None;
+    }
+
+    fn drop_tag(&mut self, ui: &mut Ui) {
+        if let Some(holder) = self.tag.take().and_then(|tag| tag.holder.get()) {
+            ui.remove_from_parent.call(holder, |_| {});
+        }
+    }
+
+    fn tag_holder(&self) -> Option<Obj> {
+        self.tag.as_ref()?.holder.get()
     }
 }
 
@@ -732,6 +782,7 @@ struct Live {
     icon_zoom: f64,
     landmark_scale: f64,
     backing_textures: HashMap<Backing, Weak>,
+    tag_texture: Option<Weak>,
     pins: Vec<EdgePin>,
     cone: Option<(bool, f32)>,
     region: &'static Region,
@@ -783,7 +834,7 @@ impl Live {
     }
 }
 
-/// Puts a marker's icon and chevron at the render scale its base and the zoom call for.
+/// Puts a marker's icon, chevron and level tag at the render scale its base and the zoom call for.
 fn scale_marker(ui: &mut Ui, view: &mut MarkerView, look: IconLook) {
     let Some(visual) = view.visual.as_ref() else { return };
     let zoom = visual.factor(look);
@@ -791,8 +842,9 @@ fn scale_marker(ui: &mut Ui, view: &mut MarkerView, look: IconLook) {
         let scale = visual.base_scale * zoom;
         ui.set_render_scale.call(widget, |a| a.set(0, Vec2 { x: scale, y: scale }));
     }
-    if let Some(backing) = visual.backing.and_then(|(image, _)| image.get()) {
-        ui.set_render_scale.call(backing, |a| a.set(0, Vec2 { x: zoom, y: zoom }));
+    let backing = visual.backing.and_then(|(image, _)| image.get());
+    for widget in [backing, view.tag_holder()].into_iter().flatten() {
+        ui.set_render_scale.call(widget, |a| a.set(0, Vec2 { x: zoom, y: zoom }));
     }
     if let Some(elevation) = view.elevation.as_mut() {
         if let Some(widget) = elevation.widget.get() {
@@ -1232,7 +1284,6 @@ fn create_visual(
         return Err("minimap is gone".into());
     };
     let size = IMAGE_ICON_SIZE * context.settings.icon_scale;
-    let extent = Vec2 { x: size, y: size };
 
     match &view.look {
         Look::GameIcon(class) => {
@@ -1272,9 +1323,18 @@ fn create_visual(
                 Load::Waiting => return Ok(None),
                 Load::Failed => return Err(format!("{path} unavailable")),
             };
-            let (image, slot) = ui.image(tree, layer, Vec2::default(), extent, z_order)?;
+            let tint = match view.actor_base {
+                Some(Base::Dungeon) => Some(OPEN_DUNGEON_TINT),
+                Some(Base::DungeonSpot) => Some(DUNGEON_SPOT_TINT),
+                _ => None,
+            };
+            let size = if tint.is_some() { size * DUNGEON_ICON_SHARE } else { size };
+            let (image, slot) = ui.image(tree, layer, Vec2::default(), Vec2 { x: size, y: size }, z_order)?;
             ui.center(slot);
             ui.set_texture(image, texture);
+            if let Some(tint) = tint {
+                ui.image_color.call(image, |a| a.set(0, tint));
+            }
             ui.set_shown(image, false);
             Ok(Some(Visual {
                 widget: Weak::new(image),
@@ -1444,6 +1504,67 @@ fn covered_by_spawner(live: &Live, view: &MarkerView) -> bool {
         })
 }
 
+/// One marker per dungeon: its tracked entrance, which shows the level, then the game's own marker for it, then
+/// the spot it can open at.
+fn covered_by_entrance(live: &Live, view: &MarkerView) -> bool {
+    let game_marker = |view: &MarkerView| matches!(view.key, MarkerKey::Location(_)) && view.kind == actors::DUNGEON;
+    let spot = view.actor_base == Some(Base::DungeonSpot);
+    let Some((x, y)) = view.world.filter(|_| spot || game_marker(view)) else { return false };
+    live.markers.values().any(|other| {
+        (other.actor_base == Some(Base::Dungeon) || (spot && game_marker(other) && other.present))
+            && other.drawable()
+            && other.world.is_some_and(|(ox, oy)| (ox - x).hypot(oy - y) <= DUNGEON_MARKER_NEAR)
+    })
+}
+
+/// Puts each shown dungeon's level on its icon, and changes or removes it when the dungeon does.
+fn refresh_dungeon_levels(ui: &mut Ui, w: &mut Widgets, live: &mut Live, actors: &mut ActorInspector, settings: &Settings) {
+    let changed: Vec<(MarkerKey, Option<i32>)> = live
+        .markers
+        .values()
+        .filter(|view| view.shown && view.actor_base == Some(Base::Dungeon))
+        .filter_map(|view| {
+            let MarkerKey::Actor(actor) = view.key else { return None };
+            let level = actors.dungeon_level(actor.get()?);
+            (level != view.tag.as_ref().map(|tag| tag.level)).then_some((view.key, level))
+        })
+        .collect();
+    for (key, level) in changed {
+        let Some(mut view) = live.markers.remove(&key) else { continue };
+        view.drop_tag(ui);
+        view.tag = level.and_then(|level| make_level_tag(ui, w, live, &view, settings, level));
+        scale_marker(ui, &mut view, live.icon_look());
+        live.markers.insert(key, view);
+    }
+}
+
+fn make_level_tag(ui: &mut Ui, w: &mut Widgets, live: &Live, view: &MarkerView, settings: &Settings, level: i32) -> Option<LevelTag> {
+    let (texture, at) = (live.tag_texture?.get()?, view.placed?);
+    let (over_fog, z) = marker_place(view, settings);
+    let (tree, layer) = (live.tree.get()?, live.layers.canvas(over_fog)?);
+    let scale = settings.icon_scale;
+    let middle = Vec2 { x: 0.5, y: 0.5 };
+    let offset = Vec2 { x: 0.0, y: TAG_OFFSET * scale };
+
+    let holder = ue::construct(ui.canvas_class, tree).ok()?;
+    let pill = w.image(tree, widgets::rgba(1.0, 1.0, 1.0, 1.0)).ok()?;
+    w.image_texture(pill, texture);
+    let slot = w.canvas_add(holder, pill, middle, 0).ok()?;
+    w.place(slot, offset, Some(Vec2 { x: TAG_SIZE.x * scale, y: TAG_SIZE.y * scale }));
+    let size = (TAG_TEXT_SIZE * scale).round().max(1.0) as i32;
+    let text = w.text(tree, &level.to_string(), size, widgets::rgba(1.0, 1.0, 1.0, 1.0), true).ok()?;
+    let slot = w.canvas_add(holder, text, middle, 1).ok()?;
+    w.place(slot, offset, None);
+
+    let extent = TAG_HOLDER_SIZE * scale;
+    let slot = ui.add(layer, holder, Vec2::default(), Vec2 { x: extent, y: extent }, z + 1).ok()?;
+    ui.center(slot);
+    ui.slot_anchors.call(slot, |a| a.set(0, Anchors { min: at, max: at }));
+    ui.set_angle.call(holder, |a| a.set(0, live.icon_angle));
+    ui.set_shown(holder, true);
+    Some(LevelTag { holder: Weak::new(holder), slot: Weak::new(slot), level })
+}
+
 fn cull_markers(
     ui: &mut Ui,
     live: &mut Live,
@@ -1585,7 +1706,7 @@ fn cull_one(
     };
     // Outside a rounded shape's edge the map is not drawn, so neither are markers there.
     let in_shape = |&(x, y): &(f64, f64)| live.layers.inside(live.layers.frame_point(live.layer_point(x, y)));
-    let target = near.filter(|at| view.present && shown_type && in_shape(at));
+    let target = near.filter(|at| view.present && shown_type && in_shape(at) && !covered_by_entrance(live, view));
     if target.is_some() && view.visual.is_none() {
         if budget.creates == 0 {
             live.needs_cull = true;
@@ -1637,8 +1758,9 @@ fn cull_one(
     if show != view.shown {
         view.shown = show;
         ui.set_shown(widget, show);
-        if let Some(backing) = view.visual.as_ref().and_then(|visual| visual.backing?.0.get()) {
-            ui.set_shown(backing, show);
+        let backing = view.visual.as_ref().and_then(|visual| visual.backing?.0.get());
+        for widget in [backing, view.tag_holder()].into_iter().flatten() {
+            ui.set_shown(widget, show);
         }
     }
     update_elevation(ui, live, view, show, context, budget, sources.badges.as_deref_mut());
@@ -1668,9 +1790,10 @@ fn place_icon(ui: &mut Ui, view: &mut MarkerView, slot: Obj, at: Vec2, tolerance
         .placed
         .is_none_or(|placed| (placed.x - at.x).abs() > tolerance || (placed.y - at.y).abs() > tolerance)
     {
-        ui.slot_anchors.call(slot, |a| a.set(0, Anchors { min: at, max: at }));
-        if let Some(backing) = view.visual.as_ref().and_then(|visual| visual.backing?.1.get()) {
-            ui.slot_anchors.call(backing, |a| a.set(0, Anchors { min: at, max: at }));
+        let backing = view.visual.as_ref().and_then(|visual| visual.backing?.1.get());
+        let tag = view.tag.as_ref().and_then(|tag| tag.slot.get());
+        for slot in [Some(slot), backing, tag].into_iter().flatten() {
+            ui.slot_anchors.call(slot, |a| a.set(0, Anchors { min: at, max: at }));
         }
         view.placed = Some(at);
     }
@@ -2354,6 +2477,9 @@ impl Minimap {
             };
             cull_markers(ui, live, &mut sources, assets, &context);
             let (locations, icons) = (sources.locations, sources.icons);
+            if let Some(actors) = sources.actors {
+                profile::time("dungeon levels", || refresh_dungeon_levels(ui, w, live, actors, settings));
+            }
             profile::time("edge pins", || choose_pins(ui, live, locations, icons, assets, &context));
         } else if let Some(actors) = actors.as_mut() {
             profile::time("follow moving", || follow_moving(ui, live, actors));
@@ -2416,7 +2542,7 @@ fn move_map(ui: &mut Ui, w: &mut Widgets, live: &mut Live, arrow: Obj, player: &
             for view in live.markers.values_mut() {
                 let visual = view.visual.as_ref().and_then(|visual| visual.widget.get());
                 let elevation = view.elevation.as_ref().and_then(|elevation| elevation.widget.get());
-                for widget in [visual, elevation].into_iter().flatten() {
+                for widget in [visual, elevation, view.tag_holder()].into_iter().flatten() {
                     ui.set_angle.call(widget, |a| a.set(0, icon_angle));
                 }
                 if elevation.is_some() {
@@ -2549,6 +2675,10 @@ impl Minimap {
             layers.hold(w, texture);
             backing_textures.insert(backing, Weak::new(texture));
         }
+        let tag_texture = layers::tag_png(TAG_SIZE.x / TAG_SIZE.y).and_then(|png| w.import_png(world, &png)).map(|texture| {
+            layers.hold(w, texture);
+            Weak::new(texture)
+        });
         let pin_arrow = layers::pin_arrow_png().and_then(|png| w.import_png(world, &png));
         let pins = (0..PIN_COUNT)
             .map(|_| EdgePin::build(ui, tree, frame, pin_arrow))
@@ -2579,6 +2709,7 @@ impl Minimap {
             icon_zoom: 1.0,
             landmark_scale: 1.0,
             backing_textures,
+            tag_texture,
             pins,
             cone: None,
             view_units,

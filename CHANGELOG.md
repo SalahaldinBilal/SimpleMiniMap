@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Dungeons near you show on the minimap: blue with the dungeon's level for open ones, gray for places where one can open. Before, they were missing almost all the time.
+
 ## [0.2.5] - 2026-12-05
 
 - Slider values in the settings window can be typed in: click the number, type, and press Enter. The left and right arrow keys move the last used slider by 1, or to the next step with Shift held.

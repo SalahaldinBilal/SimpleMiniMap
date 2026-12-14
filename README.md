@@ -8,7 +8,7 @@ Made for Palworld v1.0.5 with the UE4SS build from the Palworld Steam Workshop (
 
 - A corner minimap that uses the game's own map, its explored-area clouds and its icons.
 - Rendered terrain: the ground around you is captured from above once per area and kept, so it is far more detailed than the map art. It works in the overworld and in dungeons, where roofs are left out so you can see the rooms. Overworld terrain is saved to disk, so areas you have been to show right away next time.
-- Markers for fast travel points, bases, dungeons, towers, bosses, quests, warps, oil rigs, supply drops, treasure maps, death drops and pins.
+- Markers for fast travel points, bases, nearby dungeons (blue with their level when open, gray where one can open), towers, bosses, quests, warps, oil rigs, supply drops, treasure maps, death drops and pins.
 - Markers for wild, shiny and own pals, humans and other players, with pal portraits and an above or below arrow when they are on another level.
 - Markers for chests, eggs, effigies, notes, junk, ore, skill fruit trees, lotuses, forage, fishing spots and items lying on the ground. Every type can be switched on or off.
 - Landmarks (fast travel points, bases, dungeons, towers, bosses, quests and warps) stay readable when zoomed out, and the nearest ones off the minimap are pinned to its edge. Death drops get a red ring and the same treatment.
