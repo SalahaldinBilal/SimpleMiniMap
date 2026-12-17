@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Pins you put on the game's map show on the minimap, and so do your guild's. They stay big when zoomed out like other landmarks, and each kind has its own switch, Own pins and Guild pins.
+
 ## [0.2.6] - 2026-12-15
 
 - Dungeons near you show on the minimap: blue with the dungeon's level for open ones, gray for places where one can open. Before, they were missing almost all the time.

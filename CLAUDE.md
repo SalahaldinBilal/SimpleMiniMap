@@ -47,7 +47,8 @@ Changing the host interface: `SMM_HOST_API_VERSION` in `smm_host.h` and `API_VER
 - `layers.rs`: everything inside the minimap box: shape strips, map and fog images, marker canvases, terrain tile canvases, rim, view cone, generated textures.
 - `terrain.rs`: rendered terrain tiles (below).
 - `tilecache.rs`: terrain tiles on disk, its index and its worker thread.
-- `markers.rs`, `actors.rs`, `objects.rs`, `icons.rs`: location markers, world actors, world-wide map object models, icon tables.
+- `markers.rs`, `actors.rs`, `objects.rs`, `icons.rs`: location markers and map pins, world actors, world-wide map object models, icon tables.
+- Map pins are not locations: your own are `PalLocationManager.CustomMarkers`, your guild's are `GuildMarkers` on `GetLocalPlayerGuild`. The pictures come from the compass pin widget's default `Textures`, indexed by the pin's `IconType`. The full map's `WBP_Map_IconCustom` widget pads them into 64 px, so each picture is baked like a badge (`BakeKey::Pin`): drawn over the dark background and over white side by side, its alpha worked out from the two, trimmed to its visible part, given a dark outline so light pins read on sand and shallow water, and cached as `cache\pin-v2-<type>.png` (`PIN_STYLE` in `badges.rs`, bump it for anything that changes a pin's pixels). The own and guild tints are read once from a `WBP_Map_IconCustom` after `SetColorType` (its `Icon` image's color times its brush tint). Pins are landmarks with their own Icon zoom entries.
 - `badges.rs`: pal badges and chevrons, cached as PNG in `Mods\SimpleMiniMap\cache\`.
 - `assets.rs`: background asset loads (`KismetSystemLibrary.LoadAsset`, polled, direct load after 5 s).
 - `menu.rs`, `widgets.rs`, `keys.rs`: the Alt+J settings window, its UMG toolkit, and key polling with `GetAsyncKeyState`.

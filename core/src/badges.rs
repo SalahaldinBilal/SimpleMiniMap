@@ -12,6 +12,17 @@ use crate::ue::{self, Function, LinearColor, Name, Obj, Vec2, Weak};
 
 const STYLE: &str = "v1";
 const SOURCE_SIZE: i32 = 128;
+// A pin picture is drawn twice side by side, over the dark background and over white, to recover its alpha.
+const TARGET_WIDTH: i32 = SOURCE_SIZE * 2;
+const WHITE: LinearColor = LinearColor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+const TRIM_ALPHA: f32 = 0.02;
+const PIN_STYLE: &str = "v2";
+// The dark edge around a pin picture, as a share of the picture's size, and its linear color and opacity.
+const PIN_OUTLINE_SHARE: f32 = 0.065;
+const PIN_OUTLINE: [f32; 3] = [0.0033, 0.0056, 0.0091];
+const PIN_OUTLINE_OPACITY: f32 = 0.9;
+/// How much bigger a pin's image is than its picture, so the outline does not shrink the picture.
+pub const PIN_OUTLINE_GROWTH: f64 = 1.0 + 2.0 * PIN_OUTLINE_SHARE as f64;
 const BADGE_SIZE: u32 = 64;
 const RING_WIDTH: f32 = 3.5;
 const OUTLINE_WIDTH: f32 = 1.5;
@@ -55,12 +66,38 @@ impl BadgeKey {
     }
 }
 
+/// A picture made from a game texture and cached on disk: a pal badge, or a map pin picture by its icon type
+/// with its empty border cut off.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BakeKey {
+    Badge(BadgeKey),
+    Pin(i32),
+}
+
+impl BakeKey {
+    fn describe(self) -> String {
+        match self {
+            BakeKey::Badge(key) => {
+                let kind = if key.predator {
+                    "predator badge"
+                } else if key.boss {
+                    "boss badge"
+                } else {
+                    "badge"
+                };
+                format!("{}{kind} for {}", if key.shiny { "shiny " } else { "" }, key.character.text())
+            }
+            BakeKey::Pin(icon) => format!("pin picture {icon}"),
+        }
+    }
+}
+
 struct Drawn {
-    key: BadgeKey,
+    key: BakeKey,
     at: Instant,
 }
 
-/// Round portrait badges and elevation chevrons, made once and cached as PNG next to the mod.
+/// Round portrait badges, trimmed pin pictures and elevation chevrons, made once and cached as PNG next to the mod.
 pub struct Badges {
     folder: PathBuf,
     rendering: Obj,
@@ -72,10 +109,10 @@ pub struct Badges {
     import: Function,
     target: Option<Weak>,
     drawn: Option<Drawn>,
-    made: HashMap<BadgeKey, Weak>,
-    not_on_disk: HashSet<BadgeKey>,
-    failed: HashSet<BadgeKey>,
-    attempts: HashMap<BadgeKey, u32>,
+    made: HashMap<BakeKey, Weak>,
+    not_on_disk: HashSet<BakeKey>,
+    failed: HashSet<BakeKey>,
+    attempts: HashMap<BakeKey, u32>,
     chevrons: [Option<Weak>; 2],
 }
 
@@ -125,30 +162,36 @@ impl Badges {
         })
     }
 
-    fn badge_path(&self, key: BadgeKey) -> PathBuf {
-        let safe: String = key
-            .character
-            .text()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect();
-        let kind = if key.predator {
-            "predator"
-        } else if key.boss {
-            "boss"
-        } else {
-            "badge"
+    fn bake_path(&self, key: BakeKey) -> PathBuf {
+        let name = match key {
+            BakeKey::Pin(icon) => format!("pin-{PIN_STYLE}-{icon}"),
+            BakeKey::Badge(key) => {
+                let safe: String = key
+                    .character
+                    .text()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+                let kind = if key.predator {
+                    "predator"
+                } else if key.boss {
+                    "boss"
+                } else {
+                    "badge"
+                };
+                let shiny = if key.shiny { "-shiny" } else { "" };
+                format!("{kind}{shiny}-{STYLE}-{safe}")
+            }
         };
-        let shiny = if key.shiny { "-shiny" } else { "" };
-        self.folder.join(format!("{kind}{shiny}-{STYLE}-{safe}.png"))
+        self.folder.join(format!("{name}.png"))
     }
 
-    pub fn has_failed(&self, key: BadgeKey) -> bool {
+    pub fn has_failed(&self, key: BakeKey) -> bool {
         self.failed.contains(&key)
     }
 
-    /// A badge already made this session or cached on disk.
-    pub fn cached(&mut self, world: Obj, key: BadgeKey) -> Option<Obj> {
+    /// A picture already made this session or cached on disk.
+    pub fn cached(&mut self, world: Obj, key: BakeKey) -> Option<Obj> {
         if let Some(texture) = self.made.get(&key).and_then(|weak| weak.get()) {
             return Some(texture);
         }
@@ -156,7 +199,7 @@ impl Badges {
             return None;
         }
         let _scope = profile::scope("badge from disk");
-        let Ok(bytes) = std::fs::read(self.badge_path(key)) else {
+        let Ok(bytes) = std::fs::read(self.bake_path(key)) else {
             self.not_on_disk.insert(key);
             return None;
         };
@@ -165,9 +208,9 @@ impl Badges {
         Some(texture)
     }
 
-    /// One step of making a badge: the first call draws the portrait into the render target, a later
+    /// One step of making a picture: the first call draws the source into the render target, a later
     /// call reads it back once the GPU has had a frame to finish, so the read does not stall on it.
-    pub fn bake_step(&mut self, world: Obj, key: BadgeKey, portrait: Obj) -> BakeStep {
+    pub fn bake_step(&mut self, world: Obj, key: BakeKey, source: Obj) -> BakeStep {
         if let Some(drawn) = &self.drawn {
             if drawn.key != key {
                 if drawn.at.elapsed().as_secs() < DRAWN_TIMEOUT_SECS {
@@ -177,7 +220,7 @@ impl Badges {
             }
         }
         if self.drawn.is_none() {
-            if !profile::time("badge draw", || self.draw(world, portrait)) {
+            if !profile::time("badge draw", || self.draw(world, key, source)) {
                 return self.give_up(key);
             }
             self.drawn = Some(Drawn {
@@ -198,24 +241,22 @@ impl Badges {
             return if *attempts < BAKE_ATTEMPTS { BakeStep::Waiting } else { self.give_up(key) };
         };
         let read_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let badge = compose_badge(&pixels, SOURCE_SIZE as usize, key.ring());
-        let Some(png) = encode_png(&badge) else { return self.give_up(key) };
-        let path = self.badge_path(key);
+        let picture = match key {
+            BakeKey::Badge(badge) => compose_badge(&pixels, badge.ring()),
+            BakeKey::Pin(_) => match trim_pin(&pixels) {
+                Some(picture) => picture,
+                None => return self.give_up(key),
+            },
+        };
+        let Some(png) = encode_png(&picture) else { return self.give_up(key) };
+        let path = self.bake_path(key);
         if let Err(error) = std::fs::write(&path, &png) {
             host::warning(&format!("could not cache {}: {error}", path.display()));
         }
         let Some(texture) = self.import_png(world, &png) else { return self.give_up(key) };
         host::info(&format!(
-            "{}{} for {} made: read back in {read_ms:.1} ms, {:.1} ms total",
-            if key.shiny { "shiny " } else { "" },
-            if key.predator {
-                "predator badge"
-            } else if key.boss {
-                "boss badge"
-            } else {
-                "badge"
-            },
-            key.character.text(),
+            "{} made: read back in {read_ms:.1} ms, {:.1} ms total",
+            key.describe(),
             started.elapsed().as_secs_f64() * 1000.0
         ));
         self.made.insert(key, Weak::new(texture));
@@ -223,8 +264,8 @@ impl Badges {
         BakeStep::Done(texture)
     }
 
-    fn give_up(&mut self, key: BadgeKey) -> BakeStep {
-        host::warning(&format!("badge for {} could not be made", key.character.text()));
+    fn give_up(&mut self, key: BakeKey) -> BakeStep {
+        host::warning(&format!("{} could not be made", key.describe()));
         self.failed.insert(key);
         BakeStep::Failed
     }
@@ -268,7 +309,7 @@ impl Badges {
             .create_target
             .call(self.rendering, |a| {
                 a.set_obj(0, Some(world));
-                a.set(1, SOURCE_SIZE);
+                a.set(1, TARGET_WIDTH);
                 a.set(2, SOURCE_SIZE);
                 a.set(3, RGBA8_SRGB);
                 a.set(4, BACKGROUND);
@@ -280,7 +321,7 @@ impl Badges {
         Some(target)
     }
 
-    fn draw(&mut self, world: Obj, portrait: Obj) -> bool {
+    fn draw(&mut self, world: Obj, key: BakeKey, source: Obj) -> bool {
         let Some(target) = self.render_target(world) else { return false };
         self.clear_target.call(self.rendering, |a| {
             a.set_obj(0, Some(world));
@@ -295,17 +336,25 @@ impl Badges {
         let context = self.begin_draw.param_bytes(4, 16);
         if let Some(canvas) = Obj::from_raw(canvas) {
             let size = f64::from(SOURCE_SIZE);
-            self.draw_texture.call(canvas, |a| {
-                a.set_obj(0, Some(portrait));
-                a.set(1, Vec2::default());
-                a.set(2, Vec2 { x: size, y: size });
-                a.set(3, Vec2::default());
-                a.set(4, Vec2 { x: 1.0, y: 1.0 });
-                a.set(5, LinearColor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
-                a.set(6, BLEND_TRANSLUCENT);
-                a.set(7, 0.0f32);
-                a.set(8, Vec2 { x: 0.5, y: 0.5 });
-            });
+            // With no texture the canvas draws a white square.
+            let mut draw = |texture: Option<Obj>, x: f64| {
+                self.draw_texture.call(canvas, |a| {
+                    a.set_obj(0, texture);
+                    a.set(1, Vec2 { x, y: 0.0 });
+                    a.set(2, Vec2 { x: size, y: size });
+                    a.set(3, Vec2::default());
+                    a.set(4, Vec2 { x: 1.0, y: 1.0 });
+                    a.set(5, WHITE);
+                    a.set(6, BLEND_TRANSLUCENT);
+                    a.set(7, 0.0f32);
+                    a.set(8, Vec2 { x: 0.5, y: 0.5 });
+                });
+            };
+            draw(Some(source), 0.0);
+            if let BakeKey::Pin(_) = key {
+                draw(None, size);
+                draw(Some(source), size);
+            }
         }
         self.end_draw.call(self.rendering, |a| {
             a.set_obj(0, Some(world));
@@ -316,7 +365,7 @@ impl Badges {
 
     fn read(&mut self, world: Obj) -> Option<Vec<u32>> {
         let target = self.target.and_then(Weak::get)?;
-        let pixels_wanted = (SOURCE_SIZE * SOURCE_SIZE) as usize;
+        let pixels_wanted = (TARGET_WIDTH * SOURCE_SIZE) as usize;
         let mut pixels = Vec::with_capacity(pixels_wanted);
         ue::read_render_target(world, target, &mut pixels).ok()?;
         (pixels.len() == pixels_wanted).then_some(pixels)
@@ -339,8 +388,79 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
+fn srgb_to_linear(value: u32) -> f32 {
+    let c = value as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round() as u8
+}
+
+/// The pin picture's own colors and alpha, worked out from its copy over the background (left) and over white
+/// (right), cut to its visible part and centered in a square. `pixels` are BGRA.
+fn trim_pin(pixels: &[u32]) -> Option<RgbaImage> {
+    let (size, width) = (SOURCE_SIZE as usize, TARGET_WIDTH as usize);
+    let back = [BACKGROUND.r, BACKGROUND.g, BACKGROUND.b];
+    let channel = |p: u32, i: usize| srgb_to_linear((p >> (16 - 8 * i)) & 0xFF);
+    let unblended: Vec<[f32; 4]> = (0..size * size)
+        .map(|index| {
+            let (dark, light) = (pixels[index / size * width + index % size], pixels[index / size * width + size + index % size]);
+            let alpha = ((0..3).map(|i| 1.0 - (channel(light, i) - channel(dark, i)) / (1.0 - back[i])).sum::<f32>() / 3.0).clamp(0.0, 1.0);
+            if alpha < TRIM_ALPHA {
+                return [0.0; 4];
+            }
+            let color = |i: usize| (channel(dark, i) - back[i] * (1.0 - alpha)) / alpha;
+            [color(0), color(1), color(2), alpha]
+        })
+        .collect();
+
+    let visible = |x: usize, y: usize| unblended[y * size + x][3] > 0.0;
+    let columns: Vec<usize> = (0..size).filter(|&x| (0..size).any(|y| visible(x, y))).collect();
+    let rows: Vec<usize> = (0..size).filter(|&y| (0..size).any(|x| visible(x, y))).collect();
+    let (left, right) = (*columns.first()?, *columns.last()?);
+    let (top, bottom) = (*rows.first()?, *rows.last()?);
+    let (w, h) = (right - left + 1, bottom - top + 1);
+    let side = w.max(h);
+    let radius = side as f32 * PIN_OUTLINE_SHARE;
+    let margin = radius.ceil() as usize;
+    let full = side + 2 * margin;
+    let (offset_x, offset_y) = (margin + (side - w) / 2, margin + (side - h) / 2);
+    let at = |x: usize, y: usize| -> [f32; 4] {
+        if x < offset_x || y < offset_y || x >= offset_x + w || y >= offset_y + h {
+            return [0.0; 4];
+        }
+        unblended[(top + y - offset_y) * size + left + x - offset_x]
+    };
+    let reach = margin as isize;
+    Some(RgbaImage::from_fn(full as u32, full as u32, |x, y| {
+        let (x, y) = (x as usize, y as usize);
+        let [r, g, b, a] = at(x, y);
+        let mut outline: f32 = 0.0;
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let (nx, ny) = (x as isize + dx, y as isize + dy);
+                if nx >= 0 && ny >= 0 {
+                    let near = at(nx as usize, ny as usize)[3];
+                    outline = outline.max(near * coverage(radius - (dx as f32).hypot(dy as f32)));
+                }
+            }
+        }
+        let outline = outline * PIN_OUTLINE_OPACITY;
+        let alpha = a + outline * (1.0 - a);
+        if alpha <= 0.0 {
+            return Rgba([0, 0, 0, 0]);
+        }
+        let blend = |color: f32, i: usize| (color * a + PIN_OUTLINE[i] * outline * (1.0 - a)) / alpha;
+        Rgba([linear_to_srgb(blend(r, 0)), linear_to_srgb(blend(g, 1)), linear_to_srgb(blend(b, 2)), (alpha * 255.0).round() as u8])
+    }))
+}
+
 /// Round crop of the portrait inside a white ring with a thin dark outline. `pixels` are BGRA.
-fn compose_badge(pixels: &[u32], source_size: usize, ring_color: [f32; 3]) -> RgbaImage {
+fn compose_badge(pixels: &[u32], ring_color: [f32; 3]) -> RgbaImage {
+    let source_size = SOURCE_SIZE as usize;
     let scale = source_size as f32 / BADGE_SIZE as f32;
     let center = BADGE_SIZE as f32 / 2.0;
     let outer = center - 0.5;
@@ -350,7 +470,7 @@ fn compose_badge(pixels: &[u32], source_size: usize, ring_color: [f32; 3]) -> Rg
     let sample = |x: f32, y: f32| -> [f32; 3] {
         let sx = ((x * scale) as usize).min(source_size - 1);
         let sy = ((y * scale) as usize).min(source_size - 1);
-        let p = pixels[sy * source_size + sx];
+        let p = pixels[sy * TARGET_WIDTH as usize + sx];
         [((p >> 16) & 0xFF) as f32, ((p >> 8) & 0xFF) as f32, (p & 0xFF) as f32]
     };
 

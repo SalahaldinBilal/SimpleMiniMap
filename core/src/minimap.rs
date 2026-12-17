@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use crate::actors::{self, ActorInspector, ActorLook, Base};
 use crate::assets::{Assets, Load};
-use crate::badges::{BadgeKey, BakeStep, Badges};
+use crate::badges::{self, BadgeKey, BakeKey, BakeStep, Badges};
 use crate::game::Player;
 use crate::host;
 use crate::icons::{self, IconClassFinder, IconTable};
 use crate::keys::Keys;
 use crate::layers::{self, BackingShape, Layers};
-use crate::markers::Locations;
+use crate::markers::{self, Locations, MapPin, MapPins};
 use crate::menu::{Command, Menu, MenuContent};
 use crate::objects::{MapObject, MapObjects};
 use crate::profile;
@@ -147,6 +147,58 @@ impl BossIcon {
     }
 }
 
+const MAP_PIN_CLASS: &str = "/Game/Pal/Blueprint/UI/UserInterface/Map/WBP_Map_IconCustom.WBP_Map_IconCustom_C";
+// The compass holds the pin pictures, in the order of the pin's icon type.
+const PIN_PICTURES_CLASS: &str =
+    "/Game/Pal/Blueprint/UI/UserInterface/InGame/Compass/WBP_IngameCompass_CustomMarker.WBP_IngameCompass_CustomMarker_C";
+const PIN_PICTURES_DEFAULTS: &str =
+    "/Game/Pal/Blueprint/UI/UserInterface/InGame/Compass/WBP_IngameCompass_CustomMarker.Default__WBP_IngameCompass_CustomMarker_C";
+
+/// The full map's own pin widget, the pictures a pin can have, and the tint the widget gives them: own pins
+/// first, then guild pins.
+struct PinIcon {
+    class: Weak,
+    pictures: Vec<Option<Weak>>,
+    colors: [LinearColor; 2],
+    set_texture: Function,
+    set_color: Function,
+    icon_offset: usize,
+    image_color_offset: usize,
+    brush_tint_offset: usize,
+}
+
+impl PinIcon {
+    fn resolve(class: Obj, pictures_class: Obj) -> Result<Self, String> {
+        let defaults = ue::find(PIN_PICTURES_DEFAULTS)?;
+        let (data, count) = unsafe { ue::array_at(defaults.raw(), ue::property_offset(pictures_class, "Textures")?) }
+            .ok_or("the compass has no pin pictures")?;
+        let pointers = unsafe { std::slice::from_raw_parts(data.cast::<*mut c_void>(), count) };
+        let image_class = ue::find("/Script/UMG.Image")?;
+        let brush = ue::find("/Script/SlateCore.SlateBrush")?;
+        let slate_color = ue::find("/Script/SlateCore.SlateColor")?;
+        Ok(Self {
+            set_texture: Function::resolve(class, "SetTexture", &["Texture"])?,
+            set_color: Function::resolve(class, "SetColorType", &["IsCustomMarker"])?,
+            icon_offset: ue::property_offset(class, "Icon")?,
+            image_color_offset: ue::property_offset(image_class, "ColorAndOpacity")?,
+            brush_tint_offset: ue::property_offset(image_class, "Brush")?
+                + ue::property_offset(brush, "TintColor")?
+                + ue::property_offset(slate_color, "SpecifiedColor")?,
+            pictures: pointers.iter().map(|&pointer| Obj::from_raw(pointer).map(Weak::new)).collect(),
+            colors: [LinearColor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }; 2],
+            class: Weak::new(class),
+        })
+    }
+
+    /// The color a pin widget's picture is drawn in: its image's color times its brush's tint.
+    fn picture_color(&self, widget: Obj) -> Option<LinearColor> {
+        let image = unsafe { widget.read_obj(self.icon_offset) }?;
+        let color: LinearColor = unsafe { image.read(self.image_color_offset) };
+        let tint: LinearColor = unsafe { image.read(self.brush_tint_offset) };
+        Some(LinearColor { r: color.r * tint.r, g: color.g * tint.g, b: color.b * tint.b, a: color.a * tint.a })
+    }
+}
+
 // Where a game icon's picture looks centered, as a height fraction of its widget. The teleporter's bird is
 // top heavy, so its widget's middle looks low on a disc (measured from a screenshot).
 const OPTICAL_MIDDLES: [(&str, f64); 1] = [("WBP_Map_IconFTTower_C", 0.46)];
@@ -192,6 +244,8 @@ struct Ui {
     boss_flags: HashMap<Name, (bool, bool)>,
     boss_widget: Option<BossIcon>,
     boss_icon_broken: bool,
+    pin_icon: Option<PinIcon>,
+    pin_icon_broken: bool,
     world_map_data_class: Obj,
     region_names: Vec<(Name, &'static Region)>,
     icon_setups: HashMap<Weak, IconSetup>,
@@ -267,6 +321,8 @@ impl Ui {
             boss_flags: HashMap::new(),
             boss_widget: None,
             boss_icon_broken: false,
+            pin_icon: None,
+            pin_icon_broken: false,
             region_names: worldmap::REGIONS.iter().map(|region| (Name::new(region.name), *region)).collect(),
             icon_setups: HashMap::new(),
             icon_states: HashMap::new(),
@@ -482,6 +538,66 @@ impl Ui {
         self.boss_widget.as_mut().map_or(Load::Failed, Load::Ready)
     }
 
+    /// Loads the full map's pin widget and the pin pictures on first use, and learns the widget's colors for own
+    /// and guild pins from one of each.
+    fn load_pin_icon(&mut self, assets: &mut Assets, player: &Player) -> Load<()> {
+        if self.pin_icon_broken {
+            return Load::Failed;
+        }
+        let world = player.world;
+        let (class, pictures_class) = match (assets.get(world, MAP_PIN_CLASS), assets.get(world, PIN_PICTURES_CLASS)) {
+            (Load::Ready(class), Load::Ready(pictures_class)) => (class, pictures_class),
+            (Load::Failed, _) | (_, Load::Failed) => return Load::Failed,
+            _ => return Load::Waiting,
+        };
+        if self.pin_icon.as_ref().is_some_and(|icon| icon.class.get() == Some(class)) {
+            return Load::Ready(());
+        }
+        let icon = match PinIcon::resolve(class, pictures_class) {
+            Ok(icon) => icon,
+            Err(reason) => {
+                host::warning(&format!("map pins not drawn: {reason}"));
+                self.pin_icon_broken = true;
+                return Load::Failed;
+            }
+        };
+        let count = icon.pictures.len();
+        self.pin_icon = Some(icon);
+        for guild in [false, true] {
+            let probe = MapPin { id: ue::Guid::default(), at: Vec3::default(), icon: 0, guild };
+            let color = self.pin_widget(world, player.controller, probe).ok().and_then(|widget| {
+                let icon = self.pin_icon.as_ref()?;
+                icon.picture_color(widget)
+            });
+            match (color, self.pin_icon.as_mut()) {
+                (Some(color), Some(icon)) => icon.colors[usize::from(guild)] = color,
+                _ => host::warning(&format!("map pins: no color read for {} pins", if guild { "guild" } else { "own" })),
+            }
+        }
+        let colors = self.pin_icon.as_ref().map(|icon| icon.colors).unwrap_or_default();
+        host::info(&format!("map pins: {count} pictures, colors own {:?}, guild {:?}", colors[0], colors[1]));
+        Load::Ready(())
+    }
+
+    fn pin_picture(&self, index: i32) -> Result<Obj, String> {
+        let icon = self.pin_icon.as_ref().ok_or("pin pictures not loaded")?;
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| icon.pictures.get(index).copied().flatten()?.get())
+            .ok_or_else(|| format!("no picture for pin type {index}"))
+    }
+
+    /// The full map's widget for a pin, with its picture and the personal or guild colors.
+    fn pin_widget(&mut self, world: Obj, controller: Obj, pin: MapPin) -> Result<Obj, String> {
+        let picture = self.pin_picture(pin.icon)?;
+        let class = self.pin_icon.as_ref().and_then(|icon| icon.class.get()).ok_or("pin widget class is gone")?;
+        let widget = self.user_widget(class, world, controller)?;
+        let icon = self.pin_icon.as_mut().ok_or("pin widget not loaded")?;
+        icon.set_texture.call(widget, |a| a.set_obj(0, Some(picture)));
+        icon.set_color.call(widget, |a| a.set(0, !pin.guild));
+        Ok(widget)
+    }
+
     fn region_name_at(&self, x: f64, y: f64) -> Name {
         self.region_names
             .iter()
@@ -541,6 +657,7 @@ enum MarkerKey {
     Boss(Name),
     Actor(Weak),
     Model(Weak),
+    MapPin(ue::Guid),
 }
 
 enum Look {
@@ -548,13 +665,20 @@ enum Look {
     Texture(String),
     Character(BadgeKey),
     Boss(BossSpawner),
+    MapPin(MapPin),
     Undecided,
     Nothing,
 }
 
+/// What a picture still to be made is made from: an asset to load, or a texture already in memory.
+enum BakeSource {
+    Path(String),
+    Texture(Weak),
+}
+
 struct PendingTexture {
-    key: BadgeKey,
-    path: String,
+    key: BakeKey,
+    source: BakeSource,
 }
 
 struct Visual {
@@ -693,9 +817,9 @@ struct LevelTag {
     level: i32,
 }
 
-/// Places to find again, from the game's own location list: not pals, items or other world actors.
+/// Places to find again, from the game's own location list and map pins: not pals, items or other world actors.
 fn is_landmark(view: &MarkerView) -> bool {
-    matches!(view.key, MarkerKey::Location(_) | MarkerKey::Boss(_)) && LANDMARK_KINDS.contains(&view.kind)
+    matches!(view.key, MarkerKey::Location(_) | MarkerKey::Boss(_) | MarkerKey::MapPin(_)) && LANDMARK_KINDS.contains(&view.kind)
 }
 
 struct MarkerView {
@@ -1240,6 +1364,35 @@ fn scan_locations(ui: &mut Ui, live: &mut Live, sources: &mut Sources, world: Ob
     });
 }
 
+/// Pins from the game's map. A pin given another picture is drawn again.
+fn scan_map_pins(ui: &mut Ui, live: &mut Live, pins: &mut MapPins, manager: Option<Obj>, world: Obj, found: &mut Vec<MapPin>) {
+    if let Err(reason) = pins.current(manager, world, found) {
+        host::warning(&format!("map pins unavailable: {reason}"));
+    }
+    let mut seen = HashSet::with_capacity(found.len());
+    for &pin in found.iter() {
+        let key = MarkerKey::MapPin(pin.id);
+        seen.insert(key);
+        if let Some(view) = live.markers.get_mut(&key) {
+            if matches!(view.look, Look::MapPin(known) if known.icon == pin.icon) {
+                continue;
+            }
+            view.drop_visual(ui);
+        }
+        let kind = if pin.guild { markers::GUILD_PIN } else { markers::PIN };
+        live.markers.insert(key, MarkerView::new(key, kind, Look::MapPin(pin), true, false, Some(pin.at)));
+        live.needs_cull = true;
+    }
+    live.markers.retain(|key, view| {
+        let keep = !matches!(key, MarkerKey::MapPin(_)) || seen.contains(key);
+        if !keep {
+            view.drop_visual(ui);
+            live.needs_cull = true;
+        }
+        keep
+    });
+}
+
 fn upgrade_location_looks(ui: &mut Ui, live: &mut Live, classes: &IconClassFinder) {
     for view in live.markers.values_mut() {
         if !matches!(view.key, MarkerKey::Location(_)) || matches!(view.look, Look::GameIcon(_)) {
@@ -1407,11 +1560,24 @@ fn create_visual(
                 pending: None,
             }))
         }
+        Look::MapPin(pin) => {
+            let pin = *pin;
+            match ui.load_pin_icon(assets, context.player) {
+                Load::Ready(()) => {}
+                Load::Waiting => return Ok(None),
+                Load::Failed => return Err("pin pictures unavailable".into()),
+            }
+            let tint = ui.pin_icon.as_ref().map(|icon| icon.colors[usize::from(pin.guild)]);
+            let source = |ui: &mut Ui| ui.pin_picture(pin.icon).map(|picture| BakeSource::Texture(Weak::new(picture)));
+            let key = BakeKey::Pin(pin.icon);
+            let size = size * badges::PIN_OUTLINE_GROWTH;
+            baked_visual(ui, (tree, layer, z_order), key, size, tint, source, sources, context).map(Some)
+        }
         Look::Undecided | Look::Nothing => Err("nothing to draw".into()),
     }
 }
 
-/// A round portrait badge: from the cache when it exists, otherwise pending until it is made.
+/// A round portrait badge.
 fn badge_visual(
     ui: &mut Ui,
     tree: Obj,
@@ -1421,30 +1587,49 @@ fn badge_visual(
     sources: &mut Sources,
     context: &CullContext,
 ) -> Result<Visual, String> {
-    let world = context.player.world;
     let scale = if key.shiny || key.boss { SPECIAL_SCALE } else { 1.0 };
-    let badge_size = BADGE_ICON_SIZE * context.settings.icon_scale * scale;
-    let (image, slot) = ui.image(tree, layer, Vec2::default(), Vec2 { x: badge_size, y: badge_size }, z_order)?;
+    let size = BADGE_ICON_SIZE * context.settings.icon_scale * scale;
+    let source = |ui: &mut Ui| {
+        ui.portrait(context.player.world, key.character)
+            .map(BakeSource::Path)
+            .ok_or_else(|| format!("no portrait for {}", key.character.text()))
+    };
+    baked_visual(ui, (tree, layer, z_order), BakeKey::Badge(key), size, None, source, sources, context)
+}
+
+/// An image of a made picture: from the cache when it exists, otherwise pending until it is made.
+#[allow(clippy::too_many_arguments)]
+fn baked_visual(
+    ui: &mut Ui,
+    (tree, layer, z_order): (Obj, Obj, i32),
+    key: BakeKey,
+    size: f64,
+    tint: Option<LinearColor>,
+    source: impl FnOnce(&mut Ui) -> Result<BakeSource, String>,
+    sources: &mut Sources,
+    context: &CullContext,
+) -> Result<Visual, String> {
+    let (image, slot) = ui.image(tree, layer, Vec2::default(), Vec2 { x: size, y: size }, z_order)?;
     ui.center(slot);
+    if let Some(tint) = tint {
+        ui.image_color.call(image, |a| a.set(0, tint));
+    }
     ui.set_shown(image, false);
     let visual = |pending| Visual {
         widget: Weak::new(image),
         slot: Weak::new(slot),
         game_icon: false,
-        half_height: badge_size / 2.0,
+        half_height: size / 2.0,
         base_scale: 1.0,
         keep: None,
         backing: None,
         pending,
     };
-    if let Some(badge) = sources.badges.as_deref_mut().and_then(|badges| badges.cached(world, key)) {
-        ui.set_texture(image, badge);
+    if let Some(made) = sources.badges.as_deref_mut().and_then(|badges| badges.cached(context.player.world, key)) {
+        ui.set_texture(image, made);
         return Ok(visual(None));
     }
-    let path = ui
-        .portrait(world, key.character)
-        .ok_or_else(|| format!("no portrait for {}", key.character.text()))?;
-    Ok(visual(Some(PendingTexture { key, path })))
+    Ok(visual(Some(PendingTexture { key, source: source(ui)? })))
 }
 
 fn describe_actor(ui: &mut Ui, view: &mut MarkerView, actors: &mut ActorInspector, icons: Option<&IconTable>, player: &Player) {
@@ -1731,7 +1916,8 @@ fn cull_one(
                 if let (true, Some(widget)) = (live.icon_angle != 0.0, visual.widget.get()) {
                     ui.set_angle.call(widget, |a| a.set(0, live.icon_angle));
                 }
-                if let Some((backing, z)) = standing(view).filter(|(backing, _)| backing.shown(context.settings)) {
+                let pin = matches!(view.key, MarkerKey::MapPin(_));
+                if let Some((backing, z)) = standing(view).filter(|(backing, _)| !pin && backing.shown(context.settings)) {
                     visual.backing = make_backing(ui, live, view, context.settings, visual.game_icon, backing, z - 1);
                 }
                 view.visual = Some(visual);
@@ -1944,12 +2130,16 @@ fn finish_pending_texture(
     world: Obj,
 ) {
     let Some(pending) = view.visual.as_ref().and_then(|visual| visual.pending.as_ref()) else { return };
-    let (key, path) = (pending.key, pending.path.clone());
+    let key = pending.key;
+    let mut load = || match &pending.source {
+        BakeSource::Path(path) => assets.get(world, path),
+        BakeSource::Texture(texture) => texture.get().map_or(Load::Failed, Load::Ready),
+    };
 
     let made = sources.badges.as_deref_mut().and_then(|badges| badges.cached(world, key));
     let texture = match made {
         Some(badge) => Some(badge),
-        None => match (assets.get(world, &path), sources.badges.as_deref_mut()) {
+        None => match (load(), sources.badges.as_deref_mut()) {
             (Load::Waiting, _) => return,
             (Load::Failed, _) => None,
             (Load::Ready(source), Some(badges)) if !badges.has_failed(key) => {
@@ -1996,6 +2186,8 @@ pub struct Minimap {
     ui: Ui,
     settings: Settings,
     locations: Option<Locations>,
+    map_pins: Option<MapPins>,
+    pin_list: Vec<MapPin>,
     actors: Option<ActorInspector>,
     icons: Option<IconTable>,
     classes: Option<IconClassFinder>,
@@ -2040,6 +2232,10 @@ impl Minimap {
             ui: Ui::resolve()?,
             settings,
             locations,
+            map_pins: MapPins::new()
+                .map_err(|reason| host::warning(&format!("map pins disabled: {reason}")))
+                .ok(),
+            pin_list: Vec::new(),
             actors,
             icons: None,
             classes: None,
@@ -2358,6 +2554,8 @@ impl Minimap {
             ui,
             settings,
             locations,
+            map_pins,
+            pin_list,
             actors,
             icons,
             classes,
@@ -2434,6 +2632,10 @@ impl Minimap {
                 objects: None,
             };
             profile::time("locations", || scan_locations(ui, live, &mut sources, player.world, found));
+            if let Some(pins) = map_pins.as_mut() {
+                let manager = locations.as_mut().and_then(|locations| locations.manager(player.world));
+                profile::time("map pins", || scan_map_pins(ui, live, pins, manager, player.world, pin_list));
+            }
             profile::time("boss states", || refresh_boss_states(ui, live, assets, player.world));
             if let Some(locations) = locations.as_mut() {
                 profile::time("icon states", || refresh_icon_states(ui, live, locations));
@@ -2798,6 +3000,7 @@ fn category_widget(ui: &mut Ui, live: Option<&Live>, mut locations: Option<&mut 
                 });
                 return Some(widget);
             }
+            (Look::MapPin(pin), _) => return ui.pin_widget(player.world, player.controller, *pin).ok(),
             _ => {}
         }
     }

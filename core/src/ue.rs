@@ -295,12 +295,8 @@ impl Function {
 
     /// The objects in a TArray of object pointers parameter.
     pub fn param_objects(&self, index: usize) -> Vec<Obj> {
-        let array: ScriptArray = self.param(index);
-        let Ok(len) = usize::try_from(array.num) else { return Vec::new() };
-        if array.data.is_null() {
-            return Vec::new();
-        }
-        let pointers = unsafe { std::slice::from_raw_parts(array.data.cast::<*mut c_void>(), len) };
+        let Some((data, len)) = array_parts(self.param(index)) else { return Vec::new() };
+        let pointers = unsafe { std::slice::from_raw_parts(data.cast::<*mut c_void>(), len) };
         pointers.iter().filter_map(|&pointer| Obj::from_raw(pointer)).collect()
     }
 
@@ -372,6 +368,19 @@ struct ScriptArray {
     data: *mut c_void,
     num: i32,
     max: i32,
+}
+
+fn array_parts(array: ScriptArray) -> Option<(*mut c_void, usize)> {
+    let len = usize::try_from(array.num).ok().filter(|&len| len > 0)?;
+    (!array.data.is_null()).then_some((array.data, len))
+}
+
+/// The data and length of a TArray, None when it is empty.
+///
+/// # Safety
+/// `offset` must be the offset of a TArray field of the live object or struct at `base`.
+pub unsafe fn array_at(base: *mut c_void, offset: usize) -> Option<(*mut c_void, usize)> {
+    array_parts(unsafe { read_at(base, offset) })
 }
 
 /// An FText, copied as raw bytes. Never destroyed, so the text it shares is never freed under the engine.

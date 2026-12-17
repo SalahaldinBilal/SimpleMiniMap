@@ -116,8 +116,8 @@ const fn category(key: &'static str, label: &'static str, group: usize, kinds: &
 }
 
 /// Marker categories that can be switched off, with the marker kinds they cover:
-/// EPalLocationType values for map markers, 200 and up for world actors (see actors.rs).
-pub const CATEGORIES: [Category; 29] = [
+/// EPalLocationType values for map markers, 100 for guild pins, 200 and up for world actors (see actors.rs).
+pub const CATEGORIES: [Category; 30] = [
     category("FastTravel", "Fast travel", 0, &[3]),
     category("Bases", "Bases", 0, &[4]),
     category("Dungeons", "Dungeons", 0, &[9, 20]),
@@ -129,7 +129,8 @@ pub const CATEGORIES: [Category; 29] = [
     category("SupplyDrops", "Supply drops", 0, &[19]),
     category("TreasureMaps", "Treasure maps", 0, &[23]),
     category("DeathDrops", "Death drops", 0, &[12, 13]),
-    category("Pins", "Pins", 0, &[15]),
+    category("Pins", "Own pins", 0, &[15]),
+    category("GuildPins", "Guild pins", 0, &[100]),
     category("RespawnPoints", "Respawn points", 0, &[10]),
     category("WildPals", "Wild pals", 1, &[200]),
     category("ShinyPals", "Shiny pals", 1, &[214]),
@@ -164,7 +165,7 @@ pub const LANDMARK_SCALE_RANGE: (f64, f64) = (0.5, 3.0);
 pub const KEEP_WITHIN_RANGE: (f64, f64) = (0.0, 3000.0);
 
 /// Marker types that can keep their size when zoomed out: settings key, label, and the marker kinds covered.
-pub const KEEP_SIZE_TYPES: [(&str, &str, &[u8]); 14] = [
+pub const KEEP_SIZE_TYPES: [(&str, &str, &[u8]); 16] = [
     ("FastTravel", "Fast travel", &[3]),
     ("Bases", "Bases", &[4]),
     ("OpenDungeons", "Open dungeons", &[9, 20]),
@@ -179,6 +180,8 @@ pub const KEEP_SIZE_TYPES: [(&str, &str, &[u8]); 14] = [
     ("SkillFruitTrees", "Skill fruit trees", &[208]),
     ("SupplyDrops", "Supply drops", &[19]),
     ("TreasureMaps", "Treasure maps", &[23]),
+    ("Pins", "Own pins", &[15]),
+    ("GuildPins", "Guild pins", &[100]),
 ];
 /// Spots share their marker kind with open dungeons, so they are told apart by what is tracked.
 pub const DUNGEON_SPOTS: usize = 3;
@@ -227,9 +230,9 @@ impl KeepSize {
     }
 }
 
-/// Marker kinds that are places to find again (fast travel, bases, dungeons, towers, bosses, quests, warps).
+/// Marker kinds that are places to find again (fast travel, bases, dungeons, towers, pins, bosses, quests, warps).
 /// They sit above other markers, and can get a backing.
-pub const LANDMARK_KINDS: [u8; 12] = [3, 4, 9, 11, 16, 17, 20, 21, 22, 24, 25, 26];
+pub const LANDMARK_KINDS: [u8; 14] = [3, 4, 9, 11, 15, 16, 17, 20, 21, 22, 24, 25, 26, 100];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
