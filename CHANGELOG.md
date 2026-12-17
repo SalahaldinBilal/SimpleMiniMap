@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-17
+
 - Pins you put on the game's map show on the minimap, and so do your guild's. They stay big when zoomed out like other landmarks, and each kind has its own switch, Own pins and Guild pins.
 
 ## [0.2.6] - 2026-12-15
