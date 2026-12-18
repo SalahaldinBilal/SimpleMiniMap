@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Humans in your party or base, like the boss characters you get from 1.1's boss quests, now count as Own pals instead of Humans, so they no longer show on the minimap unless Own pals is on.
+
 ## [0.2.7] - 2026-12-17
 
 - Pins you put on the game's map show on the minimap, and so do your guild's. They stay big when zoomed out like other landmarks, and each kind has its own switch, Own pins and Guild pins.

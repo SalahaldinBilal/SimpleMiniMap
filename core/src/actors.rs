@@ -372,15 +372,15 @@ impl ActorInspector {
         }
         let individual = self.individual_of(actor);
         let id = individual.map(|individual| self.character_id.call(individual, |_| {}).returned::<Name>());
-        if !Self::ask(&mut self.is_pal_monster, self.utility, actor) {
-            let look = id.map_or(ActorLook::Hidden, |id| ActorLook::Character { id, shiny: false });
-            return Described { kind: HUMAN, look };
-        }
-        let shiny = individual.is_some_and(|individual| self.is_rare.call(individual, |_| {}).returned::<u8>() != 0);
-        let look = id.map_or(ActorLook::Hidden, |id| ActorLook::Character { id, shiny });
         let owned = Self::ask(&mut self.is_otomo, self.utility, actor)
             || Self::ask(&mut self.is_players_otomo, self.utility, actor)
             || Self::ask(&mut self.is_base_camp_pal, self.utility, actor);
+        if !Self::ask(&mut self.is_pal_monster, self.utility, actor) {
+            let look = id.map_or(ActorLook::Hidden, |id| ActorLook::Character { id, shiny: false });
+            return Described { kind: if owned { OWN_PAL } else { HUMAN }, look };
+        }
+        let shiny = individual.is_some_and(|individual| self.is_rare.call(individual, |_| {}).returned::<u8>() != 0);
+        let look = id.map_or(ActorLook::Hidden, |id| ActorLook::Character { id, shiny });
         Described {
             kind: if owned { OWN_PAL } else { WILD_PAL },
             look,
