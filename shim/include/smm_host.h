@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SMM_HOST_API_VERSION 10
+#define SMM_HOST_API_VERSION 11
 
 enum SmmModifier
 {
@@ -50,6 +50,7 @@ typedef struct SmmHostApi
     bool (*set_string)(void* ustruct, void* container, const char* name, size_t len, const char* text, size_t text_len);
     void (*set_rooted)(void* object, bool rooted);
     int32_t (*scan_objects)(void* uclass, int32_t start, double budget_ms, void** out, int32_t capacity, int32_t* out_count);
+    void* (*super_struct)(void* ustruct);
 } SmmHostApi;
 
 #ifdef __cplusplus

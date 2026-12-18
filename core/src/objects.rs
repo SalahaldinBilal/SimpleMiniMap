@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use crate::actors::{self, CHEST, ITEM_PICKUP, JUNK, ORE, SKILL_FRUIT};
 use crate::host;
 use crate::icons::IconTable;
+use crate::settings::Pickup;
 use crate::ue::{self, Function, Guid, Name, Obj, SoftObjectPtr, Vec3};
 
 const ORES_WITHOUT_MAP_ICON: [&str; 2] = ["DamagableRock0019", "DamagableRock0020"];
@@ -27,6 +28,11 @@ pub struct MapObject {
     pub at: Vec3,
     /// Static item id, for item pickups.
     pub item: Option<String>,
+}
+
+/// Skill fruit pickups go under their own category. Every other pickup is switched per item.
+pub fn is_skill_fruit(map_object_id: &str) -> bool {
+    map_object_id.contains("SkillFruit")
 }
 
 /// An item pickup type, for its row in the settings menu.
@@ -63,6 +69,8 @@ pub struct MapObjects {
     pickup_model_class: Obj,
     looks: HashMap<Name, IdLook>,
     items: HashMap<Name, Option<(String, PickupType)>>,
+    resolved: usize,
+    relic_item: Option<(Obj, Function)>,
     item_name: Function,
     text_to_string: Function,
     ui_utility: Obj,
@@ -109,6 +117,11 @@ impl MapObjects {
             utility,
             looks: HashMap::new(),
             items: HashMap::new(),
+            resolved: 0,
+            relic_item: ue::find("/Script/Pal.Default__PalItemUtility")
+                .and_then(|library| Ok((library, Function::resolve(library, "RelicTypeToItemId", &["WorldContextObject", "RelicType"])?)))
+                .map_err(|reason| host::warning(&format!("effigy names and icons unavailable: {reason}")))
+                .ok(),
             reported: false,
             instance_id_offset: ue::property_offset(model_class, "InstanceId")?,
             build_player_offset: ue::property_offset(model_class, "BuildPlayerUId")?,
@@ -149,7 +162,7 @@ impl MapObjects {
         }
         let concrete = self.concrete(model)?;
         if ue::is_a(concrete, self.pickup_model_class) {
-            return Some(IdLook::Pickup(if text.contains("SkillFruit") { SKILL_FRUIT } else { ITEM_PICKUP }));
+            return Some(IdLook::Pickup(if is_skill_fruit(&text) { SKILL_FRUIT } else { ITEM_PICKUP }));
         }
         Some(IdLook::Skip)
     }
@@ -190,7 +203,37 @@ impl MapObjects {
         Some(string.text())
     }
 
-    /// Every item pickup type seen so far, by item id.
+    /// Looks up the saved pickup types added since the last call, so the menu has them without finding them first.
+    /// Returns true when there were any.
+    pub fn resolve_saved(&mut self, world: Obj, saved: &[Pickup]) -> bool {
+        let new = &saved[self.resolved.min(saved.len())..];
+        for pickup in new {
+            self.item(world, Name::new(&pickup.id));
+        }
+        self.resolved = saved.len();
+        !new.is_empty()
+    }
+
+    /// Each effigy type's item name and icon, for the settings menu: relic type, name, icon.
+    pub fn effigy_rows(&mut self, world: Obj, count: usize) -> Vec<(usize, String, String)> {
+        let Some((library, mut function)) = self.relic_item.take() else { return Vec::new() };
+        let rows = (0..count)
+            .filter_map(|relic| {
+                let item: Name = function
+                    .call(library, |a| {
+                        a.set_obj(0, Some(world));
+                        a.set(1, u8::try_from(relic).unwrap_or_default());
+                    })
+                    .returned();
+                let (_, kind) = self.item(world, item)?;
+                Some((relic, kind.label, kind.icon))
+            })
+            .collect();
+        self.relic_item = Some((library, function));
+        rows
+    }
+
+    /// Every item pickup type looked up so far, by item id.
     pub fn pickup_types(&self) -> HashMap<String, PickupType> {
         self.items.values().flatten().cloned().collect()
     }

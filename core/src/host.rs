@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-pub const API_VERSION: u32 = 10;
+pub const API_VERSION: u32 = 11;
 
 // Field order must match SmmHostApi in shim/include/smm_host.h.
 #[repr(C)]
@@ -59,6 +59,7 @@ pub struct HostApi {
         capacity: i32,
         out_count: *mut i32,
     ) -> i32,
+    pub super_struct: unsafe extern "C" fn(ustruct: *mut c_void) -> *mut c_void,
 }
 
 static HOST: OnceLock<HostApi> = OnceLock::new();

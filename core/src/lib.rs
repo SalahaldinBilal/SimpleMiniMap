@@ -10,6 +10,7 @@ mod markers;
 mod menu;
 mod minimap;
 mod objects;
+mod pickups;
 mod profile;
 mod settings;
 mod terrain;

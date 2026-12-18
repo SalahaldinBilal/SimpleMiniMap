@@ -11,8 +11,9 @@ use crate::icons::{self, IconClassFinder, IconTable};
 use crate::keys::Keys;
 use crate::layers::{self, BackingShape, Layers};
 use crate::markers::{self, Locations, MapPin, MapPins};
-use crate::menu::{Command, Menu, MenuContent};
+use crate::menu::{Command, Menu, MenuContent, PickupRow};
 use crate::objects::{MapObject, MapObjects};
+use crate::pickups::PickupList;
 use crate::profile;
 use crate::settings::{CATEGORIES, DUNGEON_SPOTS, KEEP_SIZE_TYPES, LANDMARK_KINDS, Settings, format_keys};
 use crate::terrain::Terrain;
@@ -835,6 +836,8 @@ struct MarkerView {
     pool_revision: Option<u32>,
     /// Static item id, for item pickups, which are switched on and off per item.
     pickup: Option<String>,
+    /// EPalRelicType, for effigies, which are switched on and off per type.
+    relic: Option<u8>,
     visual: Option<Visual>,
     elevation: Option<Elevation>,
     tag: Option<LevelTag>,
@@ -857,6 +860,7 @@ impl MarkerView {
             present: true,
             pool_revision: None,
             pickup: None,
+            relic: None,
             visual: None,
             elevation: None,
             tag: None,
@@ -1244,36 +1248,22 @@ struct Sources<'a> {
     objects: Option<&'a MapObjects>,
 }
 
-/// Markers for the map objects the host knows about anywhere in the world. Returns true when it found an
-/// item pickup type the settings did not have yet.
-#[allow(clippy::too_many_arguments)]
-fn scan_map_objects(
-    ui: &mut Ui,
-    live: &mut Live,
-    objects: &mut MapObjects,
-    icons: &IconTable,
-    settings: &mut Settings,
-    world: Obj,
-    list: &mut Vec<MapObject>,
-) -> bool {
+/// Markers for the map objects the host knows about anywhere in the world.
+fn scan_map_objects(ui: &mut Ui, live: &mut Live, objects: &mut MapObjects, icons: &IconTable, world: Obj, list: &mut Vec<MapObject>) {
     let total = match objects.scan(world, icons, list) {
         Ok(total) => total,
         Err(reason) => {
             host::warning(&format!("map objects unavailable: {reason}"));
-            return false;
+            return;
         }
     };
     let mut seen = HashSet::with_capacity(list.len());
     let mut added = 0;
-    let mut learned = false;
     for object in list.iter() {
         let key = MarkerKey::Model(Weak::new(object.model));
         seen.insert(key);
         if live.markers.contains_key(&key) {
             continue;
-        }
-        if let Some(item) = &object.item {
-            learned |= settings.learn_pickup(item);
         }
         let look = Look::Texture(object.icon.clone());
         let mut view = MarkerView::new(key, object.kind, look, false, false, Some(object.at));
@@ -1298,7 +1288,6 @@ fn scan_map_objects(
         ));
     }
     live.model_kinds = list.iter().map(|object| object.kind).collect();
-    learned
 }
 
 fn location_look(kind: u8, location: Obj, locations: &mut Locations, sources_icons: Option<&IconTable>, classes: Option<&IconClassFinder>) -> Look {
@@ -1640,6 +1629,7 @@ fn describe_actor(ui: &mut Ui, view: &mut MarkerView, actors: &mut ActorInspecto
     };
     let described = actors.describe(actor, base, icons);
     view.kind = described.kind;
+    view.relic = (described.kind == actors::EFFIGY).then(|| actors.relic(actor));
     view.above_fog = described.kind == actors::PLAYER;
     view.look = match described.look {
         ActorLook::Texture(path) => Look::Texture(path),
@@ -1898,9 +1888,10 @@ fn cull_one(
         }
     }
 
-    let shown_type = match &view.pickup {
-        Some(item) => context.settings.shows_pickup(item),
-        None => context.settings.shows_kind(view.kind),
+    let shown_type = match (&view.pickup, view.relic) {
+        (Some(item), _) => context.settings.shows_pickup(item),
+        (None, Some(relic)) => context.settings.shows_effigy(relic),
+        (None, None) => context.settings.shows_kind(view.kind),
     };
     // Outside a rounded shape's edge the map is not drawn, so neither are markers there.
     let in_shape = |&(x, y): &(f64, f64)| live.layers.inside(live.layers.frame_point(live.layer_point(x, y)));
@@ -2194,6 +2185,9 @@ pub struct Minimap {
     badges: Option<Badges>,
     objects: Option<MapObjects>,
     object_list: Vec<MapObject>,
+    pickups: Option<PickupList>,
+    /// Each effigy type's name and icon for the settings menu, looked up once.
+    effigy_rows: Option<Vec<PickupRow>>,
     terrain: Option<Terrain>,
     sources_tried: bool,
     tracked: HashMap<Weak, Base>,
@@ -2244,6 +2238,10 @@ impl Minimap {
                 .map_err(|reason| host::warning(&format!("world-wide map objects disabled: {reason}")))
                 .ok(),
             object_list: Vec::new(),
+            pickups: PickupList::new()
+                .map_err(|reason| host::warning(&format!("item pickup list disabled: {reason}")))
+                .ok(),
+            effigy_rows: None,
             terrain: Terrain::new(engine)
                 .map_err(|reason| host::warning(&format!("rendered terrain disabled: {reason}")))
                 .ok(),
@@ -2305,8 +2303,16 @@ impl Minimap {
     /// Runs the settings menu, then applies whatever it changed.
     fn run_menu(&mut self, player: &Player, keys: &Keys) {
         let before = self.settings.clone();
-        let Self { menu, settings, assets, icons, objects, ui, live, locations, .. } = self;
+        let Self { menu, settings, assets, icons, objects, ui, live, locations, effigy_rows, .. } = self;
         let icons = icons.as_ref();
+        if let Some(objects) = objects.as_mut() {
+            if objects.resolve_saved(player.world, &settings.pickups) {
+                share_same_named_pickups(objects, settings);
+            }
+            if effigy_rows.is_none() {
+                *effigy_rows = Some(objects.effigy_rows(player.world, settings.effigies.len()));
+            }
+        }
         let objects = objects.as_ref();
         let live = live.as_ref();
         let category_texture = |category: usize| Self::category_icon(icons, category);
@@ -2317,6 +2323,7 @@ impl Minimap {
             category_texture: &category_texture,
             category_widget: &mut category_widget,
             pickups: &pickups,
+            effigies: effigy_rows.as_deref().unwrap_or_default(),
         };
         if menu.update(player.world, player.controller, settings, keys, assets, &mut content, player.screen_open) {
             self.apply_settings(&before, player.world);
@@ -2372,6 +2379,7 @@ impl Minimap {
         if settings.categories != before.categories
             || settings.groups != before.groups
             || settings.pickups != before.pickups
+            || settings.effigies != before.effigies
             || settings.keep_size != before.keep_size
         {
             live.needs_cull = true;
@@ -2562,11 +2570,11 @@ impl Minimap {
             badges,
             objects,
             object_list,
+            pickups,
             terrain,
             assets,
             live: live_slot,
             found,
-            unsaved_since,
             menu,
             ..
         } = self;
@@ -2596,6 +2604,12 @@ impl Minimap {
         }
         if let Some(terrain) = terrain.as_mut() {
             profile::time("terrain cache", || terrain.maintain(w, &mut live.layers, player.world));
+        }
+        if let Some(list) = pickups.as_mut() {
+            profile::time("pickup list", || list.update(player.world, assets));
+            for (item, kind) in list.take_finished().unwrap_or_default() {
+                settings.add_pickup(&item, kind);
+            }
         }
         if !show {
             return;
@@ -2643,12 +2657,7 @@ impl Minimap {
             if now >= live.next_object_scan {
                 live.next_object_scan = now + OBJECT_SCAN_EVERY;
                 if let (Some(objects), Some(icons)) = (objects.as_mut(), icons.as_ref()) {
-                    let learned = profile::time("map objects", || {
-                        scan_map_objects(ui, live, objects, icons, settings, player.world, object_list)
-                    });
-                    if learned {
-                        *unsaved_since = Some(now);
-                    }
+                    profile::time("map objects", || scan_map_objects(ui, live, objects, icons, player.world, object_list));
                     if let Some(terrain) = terrain.as_mut() {
                         let (builds, models) = objects.builds();
                         terrain.set_builds(builds, models);
@@ -3007,7 +3016,21 @@ fn category_widget(ui: &mut Ui, live: Option<&Live>, mut locations: Option<&mut 
     None
 }
 
+/// Items the game gives the same name and icon, like the egg sizes, look like one item, so they get one switch.
+fn share_same_named_pickups(objects: &MapObjects, settings: &mut Settings) {
+    let types = objects.pickup_types();
+    let mut leads: HashMap<(String, String), usize> = HashMap::new();
+    for index in 0..settings.pickups.len() {
+        let Some(kind) = types.get(&settings.pickups[index].id) else { continue };
+        let lead = *leads.entry((kind.label.clone(), kind.icon.clone())).or_insert(index);
+        if lead != index {
+            settings.share_pickup_switch(index, lead);
+        }
+    }
+}
+
 /// Item pickup types for the settings menu, by display name: index into `Settings::pickups`, name, icon.
+/// Items sharing a switch get one row.
 fn pickup_rows(objects: Option<&MapObjects>, settings: &Settings) -> Vec<(usize, String, String)> {
     let Some(objects) = objects else { return Vec::new() };
     let types = objects.pickup_types();
@@ -3015,7 +3038,8 @@ fn pickup_rows(objects: Option<&MapObjects>, settings: &Settings) -> Vec<(usize,
         .pickups
         .iter()
         .enumerate()
-        .filter_map(|(index, (item, _))| types.get(item).map(|kind| (index, kind.label.clone(), kind.icon.clone())))
+        .filter(|&(index, pickup)| pickup.lead == index)
+        .filter_map(|(index, pickup)| types.get(&pickup.id).map(|kind| (index, kind.label.clone(), kind.icon.clone())))
         .collect();
     rows.sort_by(|a, b| a.1.cmp(&b.1));
     rows

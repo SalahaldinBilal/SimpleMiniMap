@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- The Item pickups list in the settings window has every item that can lie in the world from the start, read from the game's own data. Before, an item only showed up there after you came across one, and the list emptied again after a restart. settings.ini now only lists pickups you switched away from their default.
+- Item pickups are sorted into groups by item type, like Eggs, Pal spheres and traps, and Materials, each with a switch for the whole group. Common finds such as materials, food, ammo and supplies are now hidden by default.
+- The settings window has a search box. It finds settings and marker types across all tabs by name.
+- Effigies have their own card in the Markers tab, with a switch for each kind of effigy.
+- Eggs are only under Item pickups now, with a switch per egg type. The separate Eggs switch under Items is gone, as it covered the same eggs. Egg sizes the game gives the same name share one row.
+
 ## [0.2.8] - 2026-12-18
 
 - Humans in your party or base, like the boss characters you get from 1.1's boss quests, now count as Own pals instead of Humans, so they no longer show on the minimap unless Own pals is on.

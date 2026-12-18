@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
@@ -6,7 +7,7 @@ use crate::host;
 use crate::keys::{self, Keys};
 use crate::settings::{
     self, CATEGORIES, Corner, GROUPS, ICON_SCALE_RANGE, ICON_ZOOM_RANGE, KEEP_SIZE_TYPES, KEEP_WITHIN_RANGE, LANDMARK_SCALE_RANGE, KeyBind, MEGAZOOM_RANGE, MODIFIER_SHIFT, OPACITY_RANGE,
-    PICKUPS_GROUP, ROUNDNESS_RANGE, SIZE_RANGE, Settings, TerrainUse, ZOOM_RANGE,
+    EFFIGIES_GROUP, PICKUP_KINDS, PICKUPS_GROUP, Pickup, ROUNDNESS_RANGE, SIZE_RANGE, Settings, TerrainUse, ZOOM_RANGE,
 };
 use crate::ue::{LinearColor, Margin, Obj, Vec2, Weak};
 use crate::widgets::{self, CENTER, END, FILL, Place, START, Widgets, rgba};
@@ -37,6 +38,8 @@ const CONFIRM_FOR: Duration = Duration::from_secs(3);
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
 const REPEAT_EVERY: Duration = Duration::from_millis(40);
 const MAX_DIGITS: usize = 4;
+const MAX_SEARCH: usize = 30;
+const SPACE: u8 = 0x20;
 const DIGIT_KEYS: RangeInclusive<u8> = b'0'..=b'9';
 const NUMPAD_KEYS: RangeInclusive<u8> = 0x60..=0x69;
 const HANDLE: f64 = 18.0;
@@ -64,6 +67,8 @@ enum Toggle {
     MapColors,
     TerrainCache,
     Category(usize),
+    /// Index into `RELIC_TYPES`.
+    Effigy(usize),
     Pickup(usize),
     /// Index into `KEEP_SIZE_TYPES`, like every `Keep` setting here.
     KeepSize(usize),
@@ -76,9 +81,10 @@ pub struct MenuContent<'a> {
     /// The game's own icon widget for a category's row, set up like the minimap's, when it uses one.
     pub category_widget: &'a mut dyn FnMut(usize) -> Option<Obj>,
     pub pickups: &'a dyn Fn(&Settings) -> Vec<PickupRow>,
+    pub effigies: &'a [PickupRow],
 }
 
-/// An item pickup type seen so far: index into `Settings::pickups`, display name, icon texture.
+/// A row for an item from the game: index into `Settings::pickups` or `Settings::effigies`, display name, icon texture.
 pub type PickupRow = (usize, String, String);
 
 #[derive(Clone, Copy)]
@@ -157,7 +163,8 @@ impl Toggle {
             Toggle::MapColors => settings.map_colors,
             Toggle::TerrainCache => settings.terrain_cache,
             Toggle::Category(index) => settings.categories[index],
-            Toggle::Pickup(index) => settings.pickups.get(index).is_some_and(|(_, shown)| *shown),
+            Toggle::Effigy(index) => settings.effigies[index],
+            Toggle::Pickup(index) => settings.pickups.get(index).is_some_and(|pickup| pickup.shown),
             Toggle::KeepSize(index) => settings.keep_size[index].keep,
         }
     }
@@ -178,11 +185,8 @@ impl Toggle {
             Toggle::MapColors => settings.map_colors = on,
             Toggle::TerrainCache => settings.terrain_cache = on,
             Toggle::Category(index) => settings.categories[index] = on,
-            Toggle::Pickup(index) => {
-                if let Some(entry) = settings.pickups.get_mut(index) {
-                    entry.1 = on;
-                }
-            }
+            Toggle::Effigy(index) => settings.effigies[index] = on,
+            Toggle::Pickup(index) => settings.set_pickup(index, on),
             Toggle::KeepSize(index) => settings.keep_size[index].keep = on,
         }
     }
@@ -329,6 +333,8 @@ enum Kind {
     /// `value` shows the number and is clicked to type one in.
     Slider { number: Number, slider: Weak, value: Labeled, last: f32 },
     Group { group: usize, pill: Labeled, banner: Weak, edge: Weak, count: Weak, rows: Vec<Weak>, members: Vec<Toggle> },
+    /// A sub-group card inside Item pickups. Its pill switches all of its items at once.
+    PickupCard { kind: usize, open: bool, button: Labeled, pill: Labeled, banner: Weak, edge: Weak, count: Weak, items: Weak, members: Vec<Toggle> },
     /// A card of the Icon zoom tab. `share` is the row that only counts in Relative mode.
     KeepCard { index: usize, open: bool, button: Labeled, banner: Weak, edge: Weak, items: Weak, share: Weak },
     Key { action: KeyAction, button: Labeled },
@@ -380,6 +386,32 @@ struct Window {
     activated: bool,
     /// A game screen (chat, a game menu) opened over the window, which is hidden and leaves input alone until it closes.
     stepped_aside: bool,
+    /// How many pickup types the settings had when the Item pickups rows were last brought up to date.
+    pickup_count: usize,
+    search: String,
+    search_focused: bool,
+    search_box: Option<Labeled>,
+    /// The search the rows were last filtered for, None when they need filtering again.
+    search_applied: Option<String>,
+    search_rows: Vec<SearchRow>,
+    search_cards: Vec<SearchCard>,
+    /// Text that only makes sense on its own tab, hidden while searching.
+    notes: Vec<Weak>,
+}
+
+/// A settings row, found by its label. `parent` is the page or card it sits in.
+struct SearchRow {
+    text: String,
+    row: Weak,
+    parent: Weak,
+}
+
+/// A card, found by its title, which shows all its rows. `items` holds its rows, `parent` is where it sits.
+struct SearchCard {
+    text: String,
+    edge: Weak,
+    items: Weak,
+    parent: Weak,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -440,9 +472,9 @@ impl Menu {
         &mut self.w
     }
 
-    /// Whether a binding is being captured or a number typed, so bound actions should not run.
+    /// Whether a binding is being captured, or a number or a search typed, so bound actions should not run.
     pub fn capturing_key(&self) -> bool {
-        self.window.as_ref().is_some_and(|window| window.listening.is_some() || window.typing.is_some())
+        self.window.as_ref().is_some_and(|window| window.listening.is_some() || window.typing.is_some() || window.search_focused)
     }
 
     /// Keys to watch while the window is open, on top of the bound ones.
@@ -451,6 +483,9 @@ impl Menu {
         let mut watched: Vec<u8> = DIGIT_KEYS.chain(NUMPAD_KEYS).chain([keys::BACKSPACE]).collect();
         if window.listening.is_some() {
             watched.extend(settings::bindable_keys());
+        }
+        if window.search_focused {
+            watched.extend((b'A'..=b'Z').chain([SPACE]));
         }
         watched
     }
@@ -542,6 +577,7 @@ impl Menu {
             window.next_input = Instant::now() + INPUT_EVERY;
             self.w.take_input(controller, widget);
         }
+        self.add_new_pickups(&mut window, settings, content);
         self.load_icons(&mut window, world, assets);
 
         let mut close = false;
@@ -590,6 +626,25 @@ impl Menu {
                 typed.push(digit);
                 changed = true;
             }
+        } else if window.search_focused {
+            // While typing a search, Esc clears it (or stops typing once empty), and E and R are letters.
+            if keys.plain_pressed(keys::ESCAPE) {
+                if window.search.is_empty() {
+                    window.search_focused = false;
+                } else {
+                    window.search.clear();
+                }
+                changed = true;
+            } else if keys.plain_pressed(keys::ENTER) {
+                window.search_focused = false;
+                changed = true;
+            } else if keys.pressed(keys::BACKSPACE) {
+                window.search.pop();
+                changed = true;
+            } else if let Some(typed) = typed_char(keys).filter(|_| window.search.chars().count() < MAX_SEARCH) {
+                window.search.push(typed);
+                changed = true;
+            }
         } else if keys.plain_pressed(keys::ESCAPE) {
             action = Some(Action::Close);
         } else if keys.plain_pressed(KEY_E) {
@@ -621,12 +676,23 @@ impl Menu {
                 tab = Some(index);
             }
         }
+        if let Some(search_box) = window.search_box.as_mut() {
+            if search_box.clickable.clicked(w) {
+                window.search_focused = true;
+                changed = true;
+            } else if window.search_focused && mouse_down && !search_box.clickable.was_pressed {
+                window.search_focused = false;
+                changed = true;
+            }
+        }
 
         let current = window.current;
+        let searching = !window.search.is_empty();
         let mut listen = None;
         let mut ran = None;
         for (index, control) in window.controls.iter_mut().enumerate() {
-            if control.tab != current {
+            // A search shows rows from every tab, and they all take clicks.
+            if control.tab != current && !searching {
                 continue;
             }
             match &mut control.kind {
@@ -695,6 +761,19 @@ impl Menu {
                         changed = true;
                     }
                 }
+                Kind::PickupCard { open, button, pill, members, .. } => {
+                    if pill.clickable.clicked(w) {
+                        let on = !members.iter().any(|member| member.get(settings));
+                        for member in members.iter() {
+                            member.set(settings, on);
+                        }
+                        changed = true;
+                    }
+                    if button.clickable.clicked(w) {
+                        *open = !*open;
+                        changed = true;
+                    }
+                }
                 Kind::Key { button, .. } => {
                     if button.clickable.clicked(w) {
                         listen = Some(index);
@@ -725,13 +804,12 @@ impl Menu {
             changed = true;
         }
 
-        if let Some(tab) = tab.filter(|&tab| tab != window.current) {
+        // Picking a tab ends a search, and the page visibility follows in the refresh.
+        if let Some(tab) = tab.filter(|&tab| tab != window.current || searching) {
             window.current = tab;
-            for (index, page) in window.pages.iter().enumerate() {
-                if let Some(page) = page.get() {
-                    w.visibility(page, if index == tab { widgets::SELF_HIT_TEST_INVISIBLE } else { widgets::COLLAPSED });
-                }
-            }
+            window.search.clear();
+            window.search_focused = false;
+            window.search_applied = None;
             changed = true;
         }
 
@@ -745,6 +823,7 @@ impl Menu {
                     zoom_in_keys: settings.zoom_in_keys.clone(),
                     zoom_out_keys: settings.zoom_out_keys.clone(),
                     menu_keys: settings.menu_keys.clone(),
+                    pickups: settings.pickups.iter().map(|pickup| Pickup { shown: pickup.default_shown(), ..pickup.clone() }).collect(),
                     ..defaults
                 };
                 self.sync_sliders(window, settings);
@@ -802,6 +881,30 @@ impl Menu {
         }
     }
 
+    /// Pickup types that reach the settings while the window is open get their rows added to it.
+    fn add_new_pickups(&mut self, window: &mut Window, settings: &Settings, content: &MenuContent) {
+        if settings.pickups.len() == window.pickup_count {
+            return;
+        }
+        window.pickup_count = settings.pickups.len();
+        let Some(tree) = window.tree.get() else { return };
+        let mut listed = Vec::new();
+        for control in &window.controls {
+            if let Kind::Group { group: PICKUPS_GROUP, members, .. } = &control.kind {
+                listed.extend(members.iter().filter_map(|member| if let Toggle::Pickup(index) = member { Some(*index) } else { None }));
+            }
+        }
+        let fresh: Vec<PickupRow> = (content.pickups)(settings).into_iter().filter(|(index, ..)| !listed.contains(index)).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        if let Err(reason) = add_pickup_rows(&mut self.w, window, tree, settings, fresh) {
+            host::warning(&format!("item pickup rows could not be added: {reason}"));
+        }
+        window.search_applied = None;
+        self.refresh(window, settings);
+    }
+
     fn load_icons(&mut self, window: &mut Window, world: Obj, assets: &mut Assets) {
         let w = &mut self.w;
         window.icons.retain(|(image, path)| {
@@ -830,6 +933,25 @@ impl Menu {
                 w.text_color(text, if active { ON_ACCENT } else { DIM });
             }
         }
+        if let Some(search_box) = &window.search_box {
+            let label = match (window.search.is_empty(), window.search_focused) {
+                (true, false) => "Search settings".to_owned(),
+                (_, true) => format!("{}_", window.search),
+                (false, false) => window.search.clone(),
+            };
+            if let Some(text) = search_box.text.get() {
+                w.set_text(text, &label);
+                w.text_color(text, if window.search_focused { ON_ACCENT } else if window.search.is_empty() { DIM } else { TEXT });
+            }
+            if let Some(button) = search_box.clickable.button.get() {
+                w.button_color(button, if window.search_focused { ACCENT } else { OFF });
+            }
+        }
+        if window.search_applied.as_ref() != Some(&window.search) {
+            apply_search(w, window);
+            window.search_applied = Some(window.search.clone());
+        }
+        let searching = !window.search.is_empty();
         for (index, control) in window.controls.iter().enumerate() {
             match &control.kind {
                 Kind::Switch { toggle, off, on } => {
@@ -854,7 +976,7 @@ impl Menu {
                         w.button_color(button, if typed.is_some() { ACCENT } else { OFF });
                     }
                 }
-                Kind::Group { group, pill, banner, edge, count, rows, members } => {
+                Kind::Group { group, pill, banner, edge, count, rows, members, .. } => {
                     let on = settings.groups[*group];
                     paint_choice(w, pill, on);
                     if let Some(text) = pill.text.get() {
@@ -865,7 +987,7 @@ impl Menu {
                     if let Some(count) = count.get() {
                         let text = match (on, members.len()) {
                             (false, _) => "Whole category hidden".to_string(),
-                            (true, 0) => "None found yet. Item types are added as you come across them.".to_string(),
+                            (true, 0) => "The item list is still being read from the game".to_string(),
                             (true, total) => format!("{shown} of {total} types shown"),
                         };
                         w.set_text(count, &text);
@@ -884,10 +1006,32 @@ impl Menu {
                     if let Some(button) = button.clickable.button.get() {
                         w.visibility(button, if rule.keep { widgets::VISIBLE } else { widgets::HIDDEN });
                     }
-                    for (part, shown) in [(items, *open && rule.keep), (share, rule.relative)] {
+                    // A search opens the cards it finds rows in.
+                    let parts = [(items, *open && rule.keep), (share, rule.relative)];
+                    for (part, shown) in parts.into_iter().skip(usize::from(searching)) {
                         if let Some(part) = part.get() {
                             w.visibility(part, if shown { widgets::SELF_HIT_TEST_INVISIBLE } else { widgets::COLLAPSED });
                         }
+                    }
+                }
+                Kind::PickupCard { open, button, pill, banner, edge, count, items, members, .. } => {
+                    let shown = members.iter().filter(|member| member.get(settings)).count();
+                    paint_card(w, *banner, *edge, shown > 0);
+                    paint_choice(w, pill, shown > 0);
+                    if let Some(text) = pill.text.get() {
+                        w.set_text(text, if shown == 0 { "OFF" } else if shown == members.len() { "ON" } else { "SOME" });
+                    }
+                    if let Some(text) = count.get() {
+                        w.set_text(text, &format!("{shown} of {} shown", members.len()));
+                    }
+                    if let Some(text) = button.text.get() {
+                        w.set_text(text, if *open { "-" } else { "+" });
+                    }
+                    if let Some(edge) = edge.get().filter(|_| members.is_empty() || !searching) {
+                        w.visibility(edge, if members.is_empty() { widgets::COLLAPSED } else { widgets::SELF_HIT_TEST_INVISIBLE });
+                    }
+                    if let Some(items) = items.get().filter(|_| !searching) {
+                        w.visibility(items, if *open { widgets::SELF_HIT_TEST_INVISIBLE } else { widgets::COLLAPSED });
                     }
                 }
                 Kind::Key { action, button } => {
@@ -962,6 +1106,14 @@ impl Menu {
             shown_for: 0,
             activated: false,
             stepped_aside: false,
+            pickup_count: settings.pickups.len(),
+            search: String::new(),
+            search_focused: false,
+            search_box: None,
+            search_applied: Some(String::new()),
+            search_rows: Vec::new(),
+            search_cards: Vec::new(),
+            notes: Vec::new(),
         };
 
         // Header: title and tabs.
@@ -976,6 +1128,10 @@ impl Menu {
             w.hbox_add(header_row, tab.outer, Place::auto().pad(Margin { right: 8.0, ..Margin::default() }))?;
             window.tabs.push(tab.labeled());
         }
+
+        let search = labeled_button(w, tree, "", 15, OFF, None, Some(36.0))?;
+        w.vbox_add(column, search.outer, Place::auto().pad(Margin { left: 20.0, top: 12.0, right: 20.0, bottom: 0.0 }))?;
+        window.search_box = Some(search.labeled());
 
         // Pages, one per tab, in a scroll box.
         let scroll = w.make(w.scroll_class, tree)?;
@@ -1029,6 +1185,7 @@ impl Menu {
         let note = "ON keeps an icon's size while the rest shrink as you zoom out, + shows more options.\nNeeds \"Scale icons with zoom\" in the Minimap tab.";
         let note = w.text(tree, note, 12, DIM, false)?;
         w.vbox_add(page, note, Place::auto())?;
+        window.notes.push(Weak::new(note));
         for (index, (_, label, _)) in KEEP_SIZE_TYPES.iter().enumerate() {
             add_keep_size(w, &mut window, tree, page, index, label, settings)?;
         }
@@ -1192,6 +1349,70 @@ fn group_members(group: usize) -> impl Iterator<Item = usize> {
         .map(|(index, _)| index)
 }
 
+/// A letter, digit or space typed into the search.
+fn typed_char(keys: &Keys) -> Option<char> {
+    if let Some(letter) = (b'A'..=b'Z').find(|&key| keys.pressed(key)) {
+        return Some(char::from(letter.to_ascii_lowercase()));
+    }
+    if keys.pressed(SPACE) {
+        return Some(' ');
+    }
+    typed_digit(keys)
+}
+
+/// Shows only the rows whose label holds the search, from every tab, and the cards they sit in. A card whose
+/// title holds it shows all its rows. With no search, every page but the current one is hidden again.
+fn apply_search(w: &mut Widgets, window: &Window) {
+    let query = window.search.to_lowercase();
+    let searching = !query.is_empty();
+    let visible = |shown: bool| if shown { widgets::SELF_HIT_TEST_INVISIBLE } else { widgets::COLLAPSED };
+    for (index, page) in window.pages.iter().enumerate() {
+        if let Some(page) = page.get() {
+            w.visibility(page, visible(searching || index == window.current));
+        }
+    }
+    for note in window.notes.iter().filter_map(|note| note.get()) {
+        w.visibility(note, visible(!searching));
+    }
+    let cards = &window.search_cards;
+    let card_of: HashMap<Weak, usize> = cards.iter().enumerate().map(|(index, card)| (card.items, index)).collect();
+    let chain = |mut container: Weak| {
+        let mut found = Vec::new();
+        while let Some(&card) = card_of.get(&container) {
+            found.push(card);
+            container = cards[card].parent;
+        }
+        found
+    };
+    let titled: Vec<bool> = cards.iter().map(|card| searching && card.text.contains(&query)).collect();
+    let mut shown_cards = vec![!searching; cards.len()];
+    for (index, card) in cards.iter().enumerate().filter(|&(index, _)| titled[index]) {
+        shown_cards[index] = true;
+        for outer in chain(card.parent) {
+            shown_cards[outer] = true;
+        }
+    }
+    for row in &window.search_rows {
+        let around = chain(row.parent);
+        let shown = !searching || row.text.contains(&query) || around.iter().any(|&card| titled[card]);
+        if let Some(widget) = row.row.get() {
+            w.visibility(widget, visible(shown));
+        }
+        if shown && searching {
+            for card in around {
+                shown_cards[card] = true;
+            }
+        }
+    }
+    for (card, shown) in cards.iter().zip(shown_cards) {
+        for part in [card.edge, card.items] {
+            if let Some(part) = part.get() {
+                w.visibility(part, visible(shown));
+            }
+        }
+    }
+}
+
 fn typed_digit(keys: &Keys) -> Option<char> {
     let key = DIGIT_KEYS.chain(NUMPAD_KEYS).find(|&key| keys.pressed(key))?;
     let digit = if NUMPAD_KEYS.contains(&key) { key - NUMPAD_KEYS.start() } else { key - DIGIT_KEYS.start() };
@@ -1291,7 +1512,7 @@ fn labeled_button(
 }
 
 /// A settings row: label on the left, the control on the right. Returns the row and the control's box.
-fn row(w: &mut Widgets, tree: Obj, page: Obj, label: &str, icon: Option<Obj>, indent: f32) -> Result<(Obj, Obj), String> {
+fn row(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, label: &str, icon: Option<Obj>, indent: f32) -> Result<(Obj, Obj), String> {
     let border = w.border(tree, ROW, Margin::xy(14.0, 6.0))?;
     w.vbox_add(page, border, Place::auto().pad(Margin { left: indent, top: 3.0, ..Margin::default() }))?;
     let line = w.make(w.hbox_class, tree)?;
@@ -1305,6 +1526,7 @@ fn row(w: &mut Widgets, tree: Obj, page: Obj, label: &str, icon: Option<Obj>, in
     let control = w.make(w.hbox_class, tree)?;
     let sized = w.sized(tree, control, Some(CONTROL_WIDTH), Some(34.0))?;
     w.hbox_add(line, sized, Place::auto().align(END, CENTER))?;
+    window.search_rows.push(SearchRow { text: label.to_lowercase(), row: Weak::new(border), parent: Weak::new(page) });
     Ok((border, control))
 }
 
@@ -1320,7 +1542,7 @@ fn add_switch(
     icon: Option<(Obj, f32)>,
 ) -> Result<Obj, String> {
     let (icon, indent) = icon.map_or((None, 0.0), |(icon, indent)| (Some(icon), indent));
-    let (row_border, control) = row(w, tree, page, label, icon, indent)?;
+    let (row_border, control) = row(w, window, tree, page, label, icon, indent)?;
     add_off_on(w, window, tree, control, tab, toggle)?;
     Ok(row_border)
 }
@@ -1336,7 +1558,7 @@ fn add_off_on(w: &mut Widgets, window: &mut Window, tree: Obj, line: Obj, tab: u
 }
 
 fn add_cycle(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, tab: usize, label: &str, cycle: Cycle) -> Result<Obj, String> {
-    let (row_border, control) = row(w, tree, page, label, None, 0.0)?;
+    let (row_border, control) = row(w, window, tree, page, label, None, 0.0)?;
     let left = labeled_button(w, tree, "<", 16, OFF, Some(40.0), Some(30.0))?;
     w.hbox_add(control, left.outer, Place::auto().align(START, CENTER))?;
     let text = w.text(tree, "", 15, TEXT, true)?;
@@ -1362,7 +1584,7 @@ fn add_slider(
     number: Number,
     settings: &Settings,
 ) -> Result<Obj, String> {
-    let (row_border, control) = row(w, tree, page, label, None, 0.0)?;
+    let (row_border, control) = row(w, window, tree, page, label, None, 0.0)?;
     let (min, max, step) = number.range();
     let value = number.get(settings);
     let slider = w.slider(tree, min, max, step, value, OFF, ACCENT)?;
@@ -1402,7 +1624,7 @@ struct Card {
     items: Obj,
 }
 
-fn add_card(w: &mut Widgets, tree: Obj, page: Obj, title: &str) -> Result<Card, String> {
+fn add_card(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, title: &str) -> Result<Card, String> {
     // The card's edge is a border one unit wider than its content.
     let edge = w.border(tree, CARD_EDGE, Margin::all(1.0))?;
     w.vbox_add(page, edge, Place::auto().pad(Margin { top: 14.0, ..Margin::default() }))?;
@@ -1415,16 +1637,22 @@ fn add_card(w: &mut Widgets, tree: Obj, page: Obj, title: &str) -> Result<Card, 
     w.put(banner, line)?;
     let titles = w.make(w.vbox_class, tree)?;
     w.hbox_add(line, titles, Place::fill().align(FILL, CENTER))?;
-    let title = w.text(tree, &title.to_uppercase(), 17, TEXT, true)?;
-    w.vbox_add(titles, title, Place::auto())?;
+    let heading = w.text(tree, &title.to_uppercase(), 17, TEXT, true)?;
+    w.vbox_add(titles, heading, Place::auto())?;
 
     let items = w.make(w.vbox_class, tree)?;
     w.vbox_add(card, items, Place::auto().pad(Margin { left: 20.0, top: 4.0, right: 8.0, bottom: 8.0 }))?;
+    window.search_cards.push(SearchCard {
+        text: title.to_lowercase(),
+        edge: Weak::new(edge),
+        items: Weak::new(items),
+        parent: Weak::new(page),
+    });
     Ok(Card { edge, banner, line, titles, items })
 }
 
 fn add_keep_size(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, index: usize, label: &str, settings: &Settings) -> Result<(), String> {
-    let Card { edge, banner, line, items, .. } = add_card(w, tree, page, label)?;
+    let Card { edge, banner, line, items, .. } = add_card(w, window, tree, page, label)?;
     let tab = ICON_ZOOM_TAB;
     let switch = w.make(w.hbox_class, tree)?;
     let sized = w.sized(tree, switch, Some(200.0), Some(30.0))?;
@@ -1462,7 +1690,7 @@ fn add_group(
     settings: &Settings,
     content: &mut MenuContent,
 ) -> Result<(), String> {
-    let Card { edge, banner, line, titles, items } = add_card(w, tree, page, label)?;
+    let Card { edge, banner, line, titles, items } = add_card(w, window, tree, page, label)?;
     let count = w.text(tree, "", 12, DIM, false)?;
     w.vbox_add(titles, count, Place::auto())?;
     let pill = labeled_button(w, tree, "ON", 14, ACCENT, Some(96.0), Some(34.0))?;
@@ -1470,14 +1698,14 @@ fn add_group(
 
     let mut rows = Vec::new();
     let mut members = Vec::new();
-    if group == PICKUPS_GROUP {
-        for (index, name, texture) in (content.pickups)(settings) {
-            let icon = row_icon(w, window, tree, None, Some(texture))?;
-            let toggle = Toggle::Pickup(index);
-            rows.push(Weak::new(add_switch(w, window, tree, items, 1, &name, toggle, Some((icon, 0.0)))?));
+    if group == EFFIGIES_GROUP {
+        for (relic, name, texture) in content.effigies {
+            let icon = row_icon(w, window, tree, None, Some(texture.clone()))?;
+            let toggle = Toggle::Effigy(*relic);
+            rows.push(Weak::new(add_switch(w, window, tree, items, 1, name, toggle, Some((icon, 0.0)))?));
             members.push(toggle);
         }
-    } else {
+    } else if group != PICKUPS_GROUP {
         for category in group_members(group) {
             let texture = (content.category_texture)(category);
             let widget = if texture.is_none() { (content.category_widget)(category) } else { None };
@@ -1490,21 +1718,71 @@ fn add_group(
 
     window.controls.push(Control {
         tab: 1,
-        kind: Kind::Group {
-            group,
+        kind: Kind::Group { group, pill: pill.labeled(), banner: Weak::new(banner), edge: Weak::new(edge), count: Weak::new(count), rows, members },
+    });
+    if group == PICKUPS_GROUP {
+        for (kind, (label, _)) in PICKUP_KINDS.iter().enumerate() {
+            add_pickup_card(w, window, tree, items, kind, label)?;
+        }
+        let spacer = w.make(w.hbox_class, tree)?;
+        let spacer = w.sized(tree, spacer, None, Some(14.0))?;
+        w.vbox_add(items, spacer, Place::auto())?;
+        add_pickup_rows(w, window, tree, settings, (content.pickups)(settings))?;
+    }
+    Ok(())
+}
+
+fn add_pickup_card(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, kind: usize, label: &str) -> Result<(), String> {
+    let Card { edge, banner, line, titles, items } = add_card(w, window, tree, page, label)?;
+    let count = w.text(tree, "", 12, DIM, false)?;
+    w.vbox_add(titles, count, Place::auto())?;
+    let pill = labeled_button(w, tree, "ON", 14, ACCENT, Some(96.0), Some(30.0))?;
+    w.hbox_add(line, pill.outer, Place::auto().align(END, CENTER))?;
+    let button = labeled_button(w, tree, "+", 16, OFF, Some(40.0), Some(30.0))?;
+    w.hbox_add(line, button.outer, Place::auto().pad(Margin { left: 12.0, ..Margin::default() }).align(END, CENTER))?;
+    window.controls.push(Control {
+        tab: 1,
+        kind: Kind::PickupCard {
+            kind,
+            open: false,
+            button: button.labeled(),
             pill: pill.labeled(),
             banner: Weak::new(banner),
             edge: Weak::new(edge),
             count: Weak::new(count),
-            rows,
-            members,
+            items: Weak::new(items),
+            members: Vec::new(),
         },
     });
     Ok(())
 }
 
+/// Adds pickup rows to their sub-group card, and counts them in the Item pickups card.
+fn add_pickup_rows(w: &mut Widgets, window: &mut Window, tree: Obj, settings: &Settings, pickups: Vec<PickupRow>) -> Result<(), String> {
+    for (index, name, texture) in pickups {
+        let Some(wanted) = settings.pickups.get(index).map(|pickup| pickup.kind) else { continue };
+        let card = window.controls.iter().position(|control| matches!(control.kind, Kind::PickupCard { kind, .. } if kind == wanted));
+        let Some(card) = card else { continue };
+        let Kind::PickupCard { items, .. } = &window.controls[card].kind else { continue };
+        let Some(items) = items.get() else { continue };
+        let icon = row_icon(w, window, tree, None, Some(texture))?;
+        let toggle = Toggle::Pickup(index);
+        let row = Weak::new(add_switch(w, window, tree, items, 1, &name, toggle, Some((icon, 0.0)))?);
+        if let Kind::PickupCard { members, .. } = &mut window.controls[card].kind {
+            members.push(toggle);
+        }
+        for control in &mut window.controls {
+            if let Kind::Group { group: PICKUPS_GROUP, rows, members, .. } = &mut control.kind {
+                rows.push(row);
+                members.push(toggle);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn add_key(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, label: &str, action: KeyAction) -> Result<(), String> {
-    let (_, control) = row(w, tree, page, label, None, 0.0)?;
+    let (_, control) = row(w, window, tree, page, label, None, 0.0)?;
     let button = labeled_button(w, tree, "", 14, OFF, None, Some(30.0))?;
     w.hbox_add(control, button.outer, Place::fill().align(FILL, CENTER))?;
     window.controls.push(Control { tab: KEYS_TAB, kind: Kind::Key { action, button: button.labeled() } });
@@ -1512,7 +1790,7 @@ fn add_key(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, label: &s
 }
 
 fn add_command(w: &mut Widgets, window: &mut Window, tree: Obj, page: Obj, tab: usize, label: &str, command: Command) -> Result<(), String> {
-    let (_, control) = row(w, tree, page, label, None, 0.0)?;
+    let (_, control) = row(w, window, tree, page, label, None, 0.0)?;
     let button = labeled_button(w, tree, command.label(), 14, OFF, None, Some(30.0))?;
     w.hbox_add(control, button.outer, Place::fill().align(FILL, CENTER))?;
     window.controls.push(Control { tab, kind: Kind::Command { command, button: button.labeled(), armed_until: None } });

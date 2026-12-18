@@ -11,7 +11,6 @@ pub const HUMAN: u8 = 201;
 pub const OWN_PAL: u8 = 202;
 pub const PLAYER: u8 = 203;
 pub const CHEST: u8 = 204;
-pub const EGG: u8 = 205;
 pub const EFFIGY: u8 = 206;
 pub const NOTE: u8 = 207;
 pub const SKILL_FRUIT: u8 = 208;
@@ -50,7 +49,6 @@ const TREASURE_KINDS: [(&str, Option<u8>); 2] = [("Junk", Some(JUNK)), ("SkillFr
 pub enum Base {
     Character,
     Chest,
-    Egg,
     Effigy,
     Note,
     Resource,
@@ -85,7 +83,7 @@ pub struct Described {
 /// Native classes whose actors become markers. Blueprint subclasses inherit from these.
 pub struct ActorClasses {
     player_character: Obj,
-    bases: [(Obj, Base); 11],
+    bases: [(Obj, Base); 10],
 }
 
 impl ActorClasses {
@@ -95,7 +93,6 @@ impl ActorClasses {
             bases: [
                 (ue::find("/Script/Pal.PalCharacter")?, Base::Character),
                 (ue::find("/Script/Pal.PalMapObjectTreasureBox")?, Base::Chest),
-                (ue::find("/Script/Pal.PalMapObjectPalEgg")?, Base::Egg),
                 (ue::find("/Script/Pal.PalLevelObjectRelic")?, Base::Effigy),
                 (ue::find("/Script/Pal.PalLevelObjectNote")?, Base::Note),
                 (ue::find("/Script/Pal.PalMapObjectSpawnerSimple")?, Base::Resource),
@@ -297,13 +294,18 @@ impl ActorInspector {
             Base::Chest => !self.opened(actor),
             Base::FishingSpot => self.fish_gone.call(actor, |_| {}).returned::<u8>() == 0,
             Base::Rock => self.rock_in_world(actor),
-            Base::Egg | Base::Resource | Base::FruitTree | Base::Dungeon | Base::DungeonSpot => true,
+            Base::Resource | Base::FruitTree | Base::Dungeon | Base::DungeonSpot => true,
         }
     }
 
     /// The local player's own character: the controller's pawn, or any pawn that controller drives.
     pub fn is_local_player(&self, actor: Obj, pawn: Obj, controller: Obj) -> bool {
         actor == pawn || unsafe { actor.read_obj(self.controller_offset) } == Some(controller)
+    }
+
+    /// An effigy's EPalRelicType.
+    pub fn relic(&mut self, actor: Obj) -> u8 {
+        self.relic_type.call(actor, |_| {}).returned()
     }
 
     pub fn describe(&mut self, actor: Obj, base: Base, icons: Option<&IconTable>) -> Described {
@@ -342,12 +344,8 @@ impl ActorInspector {
                 };
                 Described { kind: ORE, look }
             }
-            Base::Egg => Described {
-                kind: EGG,
-                look: ActorLook::Texture(egg_icon(actor)),
-            },
             Base::Effigy => {
-                let relic: u8 = self.relic_type.call(actor, |_| {}).returned();
+                let relic = self.relic(actor);
                 let path = icons
                     .and_then(|icons| icons.for_relic(relic))
                     .map_or_else(|| format!("{ITEM_ICONS}T_itemicon_Relic.T_itemicon_Relic"), str::to_owned);
@@ -427,7 +425,6 @@ pub fn kind_icon(kind: u8) -> Option<String> {
         WILD_PAL | SHINY_PAL | OWN_PAL => portrait("SheepBall"),
         HUMAN => portrait("Police"),
         PLAYER => compass_icon("T_icon_map_member"),
-        EGG => format!("{ITEM_ICONS}T_itemicon_Material_PalEgg.T_itemicon_Material_PalEgg"),
         EFFIGY => format!("{ITEM_ICONS}T_itemicon_Relic.T_itemicon_Relic"),
         NOTE => compass_icon("T_icon_compass_ClearCheck"),
         CHEST | JUNK | SKILL_FRUIT | ORE | LOTUS | FORAGE | FISHING => {
@@ -438,20 +435,3 @@ pub fn kind_icon(kind: u8) -> Option<String> {
     })
 }
 
-/// Wild egg blueprints are BP_MapObject_PickupItem_PalEgg[_<Element>]_C; the element picks the item icon.
-fn egg_icon(actor: Obj) -> String {
-    let class = actor.class().map(Obj::name).unwrap_or_default();
-    let element = class
-        .strip_prefix("BP_MapObject_PickupItem_PalEgg")
-        .and_then(|rest| rest.strip_suffix("_C"))
-        .map(|rest| rest.trim_start_matches('_'));
-    let file = match element {
-        Some("") | Some("Base") => "T_itemicon_Material_PalEgg".to_string(),
-        Some("MutationPal") => "T_itemicon_Material_PalEgg_MutationPal".to_string(),
-        Some(element @ ("Dark" | "Dragon" | "Earth" | "Electricity" | "Fire" | "Ice" | "Leaf" | "Water" | "WorldTree")) => {
-            format!("T_itemicon_Material_PalEgg_{element}_01")
-        }
-        _ => "T_itemicon_Material_PalEgg_Unknown".to_string(),
-    };
-    format!("{ITEM_ICONS}{file}.{file}")
-}

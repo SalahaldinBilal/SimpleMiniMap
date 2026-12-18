@@ -95,6 +95,10 @@ pub unsafe fn soft_path(soft_object_ptr: *const u8) -> String {
     })
 }
 
+pub fn super_struct(ustruct: Obj) -> Option<Obj> {
+    Obj::from_raw(unsafe { (host::api().super_struct)(ustruct.raw()) })
+}
+
 pub fn is_a(object: Obj, class: Obj) -> bool {
     unsafe { (host::api().is_a)(object.raw(), class.raw()) }
 }

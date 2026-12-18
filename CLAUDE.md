@@ -1,10 +1,10 @@
 # SimpleMiniMap
 
-A minimap mod for Palworld (v1.0.5, UE 5.1.1). It is a native UE4SS C++ mod whose logic lives in Rust.
+A minimap mod for Palworld (v1.1.0, UE 5.1). It is a native UE4SS C++ mod whose logic lives in Rust.
 
 - `shim/` is a thin C++ layer built against UE4SS. It exports `start_mod`/`uninstall_mod`, registers hooks and hands Rust a table of host functions (`shim/include/smm_host.h`).
 - `core/` is a Rust `staticlib` linked into the same `main.dll`. All minimap logic is here.
-- `deps/RE-UE4SS` is a git submodule pinned to `2281fa311e417b1dfddedbcd49972d764fddb244`, the exact UE4SS build the Palworld Steam Workshop package ships (v3.0.1 Beta). C++ mods must be built against the UE4SS version the game runs, so if the Workshop UE4SS updates, move the submodule and rebuild.
+- `deps/RE-UE4SS` is a git submodule pinned to `v4.0.0` (`30afe5fff94a94c2313e220b2002059a080da9a0`), the UE4SS build the Palworld Steam Workshop package ships (the first line of `UE4SS.log` names it). Its nested `deps/first/Unreal` is `6f8683ff`. C++ mods must be built against the UE4SS version the game runs, so if the Workshop UE4SS updates, move the submodule and rebuild. The repo root ignores submodule changes, so a new pin is only recorded with `git add deps/RE-UE4SS`. `UEPseudo` (the nested `Unreal`) is private and its URL is SSH. Without an SSH key, fetch it over HTTPS with the `gh` login (`git -c "credential.helper=!gh auth git-credential" fetch https://github.com/Re-UE4SS/UEPseudo.git <commit>`).
 
 ## Working on this project
 
@@ -13,7 +13,7 @@ A minimap mod for Palworld (v1.0.5, UE 5.1.1). It is a native UE4SS C++ mod whos
 - Batch several researched changes into one build, then ask for one test.
 - Only read-only git commands. Give the user any other git command to run.
 - Defaults must work without the user setting anything up.
-- Pre-release: no migration code for old settings files.
+- The mod is released: when a setting is renamed or removed, carry the old value over in `Settings::load`, like `OnlyShinyWildPals`, `Eggs` and `Effigies` under `[Markers]`.
 - No em dashes, no semicolons in prose, minimal comments (one line, only for constraints the code cannot show).
 
 ## Build and deploy
@@ -48,6 +48,9 @@ Changing the host interface: `SMM_HOST_API_VERSION` in `smm_host.h` and `API_VER
 - `terrain.rs`: rendered terrain tiles (below).
 - `tilecache.rs`: terrain tiles on disk, its index and its worker thread.
 - `markers.rs`, `actors.rs`, `objects.rs`, `icons.rs`: location markers and map pins, world actors, world-wide map object models, icon tables.
+- `pickups.rs`: the Item pickups list, built once per session from game data, a step per frame. Pickup blueprints (descended from `BP_MapObject_PickupItem_Base`) and item pile spawners (descended from `PalMapObjectSpawnerTreasureBox`, placing a `BP_MapObject_TreasureBox_VisibleContent` object) are found through the asset registry's `ParentClass` tags without loading anything, then only those load in the background. Items come from the pickups' `DropItems` templates, the spawners' default lottery groups and the items of type `MaterialPalEgg`. A lottery group a spawner also uses for a chest is a chest lottery and is left out (the generic `BP_PalMapObjectSpawnerTreasureBox_VisibleContent` defaults to `Grass01`, a placeholder its placements override). Nothing is learned from the world. Each item's `TypeB` picks its sub-group and default (`PICKUP_KINDS`, `pickup_kind` in `settings.rs`). `settings.ini` only keeps pickups switched away from their default.
+- Wild eggs are only item pickups (world-wide models). Their actors (`PalMapObjectPalEgg`) are the same eggs seen up close, so they are not tracked. Effigies have their own marker group with a switch per `EPalRelicType` (`RELIC_TYPES`, `[Effigies]` in `settings.ini`), named and pictured from `PalItemUtility.RelicTypeToItemId`.
+- The settings window's search (`apply_search` in `menu.rs`) covers every row and card: `row` and `add_card` register them. Typing is key polling like the slider values, so E and R are letters while the search box has focus.
 - Map pins are not locations: your own are `PalLocationManager.CustomMarkers`, your guild's are `GuildMarkers` on `GetLocalPlayerGuild`. The pictures come from the compass pin widget's default `Textures`, indexed by the pin's `IconType`. The full map's `WBP_Map_IconCustom` widget pads them into 64 px, so each picture is baked like a badge (`BakeKey::Pin`): drawn over the dark background and over white side by side, its alpha worked out from the two, trimmed to its visible part, given a dark outline so light pins read on sand and shallow water, and cached as `cache\pin-v2-<type>.png` (`PIN_STYLE` in `badges.rs`, bump it for anything that changes a pin's pixels). The own and guild tints are read once from a `WBP_Map_IconCustom` after `SetColorType` (its `Icon` image's color times its brush tint). Pins are landmarks with their own Icon zoom entries.
 - `badges.rs`: pal badges and chevrons, cached as PNG in `Mods\SimpleMiniMap\cache\`.
 - `assets.rs`: background asset loads (`KismetSystemLibrary.LoadAsset`, polled, direct load after 5 s).
@@ -101,6 +104,7 @@ Changing the host interface: `SMM_HOST_API_VERSION` in `smm_host.h` and `API_VER
 - Performance pass from the timing tree. Known spikes:
   - badge bakes (readbacks)
   - the map icon class poll: `find_instance("WBP_Map_Base_C")` walks every object, 30 to 45 ms, every 10 s until the game's own map has been opened in the session
+  - the item pickup list's first step: one frame of about 8 ms at the first world load, for the asset registry's `GetAssetsByClass` call listing every blueprint class (a single engine call, so it cannot be split)
   - terrain tile saves: the frame a media capture starts is 4 to 20 ms longer, with a new or a reused capture alike. Untried fixes: `ImageWriteBlueprintLibrary.ExportToDisk` with `bAsync`, then our own non-blocking D3D12 copy in the shim. Saving only behind menus was rejected (it moves the hitch into menus).
 - Hitches and other known issues are only recorded here, never in `README.md` or the Workshop description.
 - Releases: `.github/workflows/release.yml` runs on a `v*.*.*` tag that must match the version in `core/Cargo.toml`, `ModVersion` in `shim/src/dllmain.cpp` and `workshop/Info.json`. It builds with Ninja and `SMM_DEPLOY=OFF`, publishes `SimpleMiniMap-<version>.zip` (a `SimpleMiniMap` folder with `dlls\main.dll` and `enabled.txt`) as a GitHub release, and uploads to the Steam Workshop (Palworld app 1623730) with steamcmd. Release notes come from the version's section in `CHANGELOG.md`, which must not contain double quotes or backslashes either (the Workshop upload rejects them). Changes go under `## [Unreleased]`, and `./scripts/bump-version.ps1 <version>` sets the version in all of them and turns that section into the release's. The Workshop item is built from `workshop/` (`Info.json`, `thumbnail.png`, and `description.txt` in Steam BBCode, with no double quotes or backslashes). Keep `README.md` and `workshop/description.txt` in step with features, keys and defaults. The user runs git.

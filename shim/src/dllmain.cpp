@@ -395,6 +395,11 @@ namespace
         });
     }
 
+    void* host_super_struct(void* ustruct)
+    {
+        return static_cast<UStruct*>(ustruct)->GetSuperStruct();
+    }
+
     void host_bind_key(uint8_t key, uint8_t modifiers, uint32_t action);
 
     void* host_find_instance(const char* class_name, size_t len)
@@ -441,6 +446,7 @@ namespace
         .set_string = &host_set_string,
         .set_rooted = &host_set_rooted,
         .scan_objects = &host_scan_objects,
+        .super_struct = &host_super_struct,
     };
 } // namespace
 

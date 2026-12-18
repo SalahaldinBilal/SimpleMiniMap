@@ -90,19 +90,83 @@ impl TerrainUse {
 }
 
 /// Groups of marker categories, each with its own master switch.
-pub const GROUPS: [(&str, &str); 5] = [
+pub const GROUPS: [(&str, &str); 6] = [
     ("Map", "Map"),
     ("PalsAndPeople", "Pals and people"),
     ("Items", "Items"),
     ("Resources", "Resources"),
+    ("Effigies", "Effigies"),
     ("Pickups", "Item pickups"),
 ];
 
-/// The group whose switches are per item type, found while playing rather than fixed.
-pub const PICKUPS_GROUP: usize = 4;
+/// The group with a switch per effigy type.
+pub const EFFIGIES_GROUP: usize = 4;
 
-/// Item pickups hidden until switched on: too common to be worth a marker.
-const PICKUPS_OFF_BY_DEFAULT: [&str; 8] = ["Wood", "Stone", "Pal_crystal_S", "Berries", "Egg", "Arrow", "Leather", "Wool"];
+/// The group whose switches are per item type, read from the game's data rather than fixed.
+pub const PICKUPS_GROUP: usize = 5;
+
+/// EPalRelicType names, in the enum's order, as the keys of the [Effigies] section.
+pub const RELIC_TYPES: [&str; 13] = [
+    "CapturePower",
+    "HungerReduction",
+    "SwimSpeed",
+    "FoodDecayReduction",
+    "JumpPower",
+    "GliderSpeed",
+    "ClimbSpeed",
+    "StatusAilmentResist",
+    "StaminaReduction",
+    "SphereHoming",
+    "ExpBonus",
+    "RainbowPassiveRate",
+    "MoveSpeed",
+];
+
+/// Sub-groups of Item pickups and whether their items start shown. Common finds start hidden.
+pub const PICKUP_KINDS: [(&str, bool); 9] = [
+    ("Eggs", true),
+    ("Pal spheres and traps", true),
+    ("Pal upgrades and skill fruits", true),
+    ("Technology, schematics and treasure maps", true),
+    ("Weapons and armor", true),
+    ("Key items", true),
+    ("Materials", false),
+    ("Food", false),
+    ("Ammo, supplies and other", false),
+];
+
+const EGG_KIND: usize = 0;
+
+/// The sub-group of an item, from its EPalItemTypeB value in the game's item data.
+pub fn pickup_kind(item_type: u8) -> usize {
+    match item_type {
+        30 => 0,
+        16..=19 | 67 => 1,
+        34 | 38..=45 | 71..=73 => 2,
+        35 | 36 | 63 | 68 => 3,
+        1..=15 | 20..=22 | 57 | 58 | 62 => 4,
+        54..=56 | 65 | 66 | 69 | 70 => 5,
+        23..=29 => 6,
+        47..=53 => 7,
+        _ => 8,
+    }
+}
+
+/// An item pickup type. Items the game gives the same name and icon (egg sizes) share one switch, kept by
+/// `lead`, the index of the first of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pickup {
+    pub id: String,
+    pub kind: usize,
+    pub shown: bool,
+    pub lead: usize,
+}
+
+impl Pickup {
+    pub fn default_shown(&self) -> bool {
+        PICKUP_KINDS[self.kind].1
+    }
+}
 
 pub struct Category {
     pub key: &'static str,
@@ -117,7 +181,7 @@ const fn category(key: &'static str, label: &'static str, group: usize, kinds: &
 
 /// Marker categories that can be switched off, with the marker kinds they cover:
 /// EPalLocationType values for map markers, 100 for guild pins, 200 and up for world actors (see actors.rs).
-pub const CATEGORIES: [Category; 30] = [
+pub const CATEGORIES: [Category; 28] = [
     category("FastTravel", "Fast travel", 0, &[3]),
     category("Bases", "Bases", 0, &[4]),
     category("Dungeons", "Dungeons", 0, &[9, 20]),
@@ -138,8 +202,6 @@ pub const CATEGORIES: [Category; 30] = [
     category("Humans", "Humans", 1, &[201]),
     category("Players", "Players", 1, &[203]),
     category("Chests", "Chests", 2, &[204]),
-    category("Eggs", "Eggs", 2, &[205]),
-    category("Effigies", "Effigies", 2, &[206]),
     category("Notes", "Notes", 2, &[207]),
     category("Junk", "Junk", 2, &[212]),
     category("Ore", "Ore", 3, &[209]),
@@ -280,8 +342,14 @@ pub struct Settings {
     pub groups: Vec<bool>,
     /// One for each of `KEEP_SIZE_TYPES`.
     pub keep_size: Vec<KeepSize>,
-    /// Item pickups by static item id, in the order they were first seen.
-    pub pickups: Vec<(String, bool)>,
+    /// One for each of `RELIC_TYPES`.
+    pub effigies: Vec<bool>,
+    /// Item pickups from the game's data. Only grows during a session, as the menu indexes into it.
+    pub pickups: Vec<Pickup>,
+    /// Pickup switches read from the file, by item id, applied as the pickups arrive.
+    pub pickup_choices: Vec<(String, bool)>,
+    /// The old Markers.Eggs switch was off, so egg pickups start hidden. Kept in the file until they arrive.
+    pub old_eggs_hidden: bool,
 }
 
 impl Default for Settings {
@@ -331,7 +399,10 @@ impl Default for Settings {
                     _ => KeepSize::DEFAULT,
                 })
                 .collect(),
+            effigies: vec![true; RELIC_TYPES.len()],
             pickups: Vec::new(),
+            pickup_choices: Vec::new(),
+            old_eggs_hidden: false,
         }
     }
 }
@@ -345,24 +416,47 @@ impl Settings {
         self.categories[index] && CATEGORIES[index].group.is_none_or(|group| self.groups[group])
     }
 
-    pub fn shows_pickup(&self, item: &str) -> bool {
-        self.groups[PICKUPS_GROUP]
-            && self
-                .pickups
-                .iter()
-                .find(|(known, _)| known.eq_ignore_ascii_case(item))
-                .is_none_or(|(_, shown)| *shown)
+    pub fn shows_effigy(&self, relic: u8) -> bool {
+        self.groups[EFFIGIES_GROUP] && self.effigies.get(usize::from(relic)).copied().unwrap_or(true)
     }
 
-    /// Adds an item pickup type the first time it is seen. Returns true when it was new. Item ids are matched
-    /// without regard to case, as the game spells some differently in different places.
-    pub fn learn_pickup(&mut self, item: &str) -> bool {
-        if self.pickups.iter().any(|(known, _)| known.eq_ignore_ascii_case(item)) {
-            return false;
+    /// Items not in the list have no switch, so they show.
+    pub fn shows_pickup(&self, item: &str) -> bool {
+        self.groups[PICKUPS_GROUP]
+            && match self.pickups.iter().find(|pickup| pickup.id.eq_ignore_ascii_case(item)) {
+                Some(pickup) => pickup.shown,
+                None => self.pickup_choice(item).unwrap_or(true),
+            }
+    }
+
+    fn pickup_choice(&self, item: &str) -> Option<bool> {
+        self.pickup_choices.iter().find(|(known, _)| known.eq_ignore_ascii_case(item)).map(|(_, shown)| *shown)
+    }
+
+    /// Adds an item pickup type, switched as the file says or else by its sub-group, unless it is already there.
+    /// Item ids are matched without regard to case, as the game spells some differently in different places.
+    pub fn add_pickup(&mut self, item: &str, kind: usize) {
+        if self.pickups.iter().any(|pickup| pickup.id.eq_ignore_ascii_case(item)) {
+            return;
         }
-        let off = PICKUPS_OFF_BY_DEFAULT.iter().any(|known| known.eq_ignore_ascii_case(item));
-        self.pickups.push((item.to_owned(), !off));
-        true
+        let default = PICKUP_KINDS[kind].1 && !(kind == EGG_KIND && self.old_eggs_hidden);
+        let shown = self.pickup_choice(item).unwrap_or(default);
+        self.pickups.push(Pickup { id: item.to_owned(), kind, shown, lead: self.pickups.len() });
+    }
+
+    /// Makes `index` share the switch of `lead`.
+    pub fn share_pickup_switch(&mut self, index: usize, lead: usize) {
+        let shown = self.pickups[lead].shown;
+        let pickup = &mut self.pickups[index];
+        pickup.lead = lead;
+        pickup.shown = shown;
+    }
+
+    /// Switches a pickup and every item sharing its switch.
+    pub fn set_pickup(&mut self, lead: usize, shown: bool) {
+        for pickup in self.pickups.iter_mut().filter(|pickup| pickup.lead == lead) {
+            pickup.shown = shown;
+        }
     }
 
     /// Every key some binding uses, for the keyboard poll.
@@ -394,6 +488,19 @@ impl Settings {
                 only_shiny = parse_bool(value) == Some(true);
                 continue;
             }
+            // Replaced by the Eggs sub-group of Item pickups.
+            if line_section == "markers" && key.eq_ignore_ascii_case("Eggs") {
+                settings.old_eggs_hidden = parse_bool(value) == Some(false);
+                seen.push("markers.eggs".to_owned());
+                continue;
+            }
+            // Replaced by the [Effigies] section, which a file with this line does not have yet.
+            if line_section == "markers" && key.eq_ignore_ascii_case("Effigies") {
+                if parse_bool(value) == Some(false) {
+                    settings.effigies.fill(false);
+                }
+                continue;
+            }
             if settings.apply(&line_section, key, value) {
                 seen.push(format!("{line_section}.{}", key.to_ascii_lowercase()));
             } else {
@@ -422,10 +529,8 @@ impl Settings {
         // Item ids keep their spelling, as they are written back to the file and shown in the menu.
         if section == "pickups" {
             let Some(shown) = parse_bool(value) else { return false };
-            self.learn_pickup(key);
-            if let Some(entry) = self.pickups.iter_mut().find(|(known, _)| known.eq_ignore_ascii_case(key)) {
-                entry.1 = shown;
-            }
+            self.pickup_choices.retain(|(known, _)| !known.eq_ignore_ascii_case(key));
+            self.pickup_choices.push((key.to_owned(), shown));
             return true;
         }
         let key = key.to_ascii_lowercase();
@@ -476,6 +581,10 @@ impl Settings {
             ("keys", "menu") => set_keys(&mut self.menu_keys, value),
             ("markergroups", name) => match GROUPS.iter().position(|(known, _)| known.eq_ignore_ascii_case(name)) {
                 Some(index) => parse_bool(value).map(|v| self.groups[index] = v).is_some(),
+                None => false,
+            },
+            ("effigies", name) => match RELIC_TYPES.iter().position(|known| known.eq_ignore_ascii_case(name)) {
+                Some(index) => parse_bool(value).map(|v| self.effigies[index] = v).is_some(),
                 None => false,
             },
             ("iconzoom", name) => match KEEP_SIZE_TYPES.iter().position(|(known, ..)| known.eq_ignore_ascii_case(name)) {
@@ -572,6 +681,15 @@ impl Settings {
         for (category, shown) in CATEGORIES.iter().zip(&self.categories) {
             let _ = writeln!(text, "{} = {shown}", category.key);
         }
+        if self.old_eggs_hidden && !self.pickups.iter().any(|pickup| pickup.kind == EGG_KIND) {
+            let _ = writeln!(text, "Eggs = false");
+        }
+        let _ = writeln!(text);
+        let _ = writeln!(text, "[Effigies]");
+        let _ = writeln!(text, "; effigies by the status they raise");
+        for (key, shown) in RELIC_TYPES.iter().zip(&self.effigies) {
+            let _ = writeln!(text, "{key} = {shown}");
+        }
         let _ = writeln!(text);
         let _ = writeln!(text, "[IconZoom]");
         let _ = writeln!(text, "; icons that can keep their size when you zoom out, while the rest shrink. Four values for each:");
@@ -582,8 +700,12 @@ impl Settings {
         }
         let _ = writeln!(text);
         let _ = writeln!(text, "[Pickups]");
-        let _ = writeln!(text, "; items lying in the world, by item id, added as they are found");
-        for (item, shown) in &self.pickups {
+        let _ = writeln!(text, "; items lying in the world, by item id. Only ones switched away from their default are listed");
+        for pickup in self.pickups.iter().filter(|pickup| pickup.shown != pickup.default_shown()) {
+            let _ = writeln!(text, "{} = {}", pickup.id, pickup.shown);
+        }
+        // Kept until the item list has been read this session, so a session without it loses nothing.
+        for (item, shown) in self.pickup_choices.iter().filter(|(item, _)| !self.pickups.iter().any(|pickup| pickup.id.eq_ignore_ascii_case(item))) {
             let _ = writeln!(text, "{item} = {shown}");
         }
         text
