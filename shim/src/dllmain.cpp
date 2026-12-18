@@ -450,7 +450,7 @@ class SimpleMiniMap final : public CppUserModBase
     SimpleMiniMap()
     {
         ModName = STR("SimpleMiniMap");
-        ModVersion = STR("0.2.7");
+        ModVersion = STR("0.2.8");
         ModDescription = STR("A minimap for Palworld");
         ModAuthors = STR("SalahaldinBilal");
         s_instance = this;

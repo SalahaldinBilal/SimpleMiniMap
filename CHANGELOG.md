@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-18
+
 - Humans in your party or base, like the boss characters you get from 1.1's boss quests, now count as Own pals instead of Humans, so they no longer show on the minimap unless Own pals is on.
 
 ## [0.2.7] - 2026-12-17
