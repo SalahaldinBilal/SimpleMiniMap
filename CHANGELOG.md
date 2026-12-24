@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Fixed a random crash, sometimes after hours of play, that happened while the game's own map had not been opened yet in the session. The mod kept a map widget class the game can unload and load again, and then read it after it was freed.
+
 ## [0.3.0] - 2026-12-19
 
 - The Item pickups list in the settings window has every item that can lie in the world from the start, read from the game's own data. Before, an item only showed up there after you came across one, and the list emptied again after a restart. settings.ini now only lists pickups you switched away from their default.
