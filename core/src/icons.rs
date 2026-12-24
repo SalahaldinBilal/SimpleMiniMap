@@ -8,6 +8,8 @@ use crate::ue::{self, Function, Name, Obj, Weak};
 const TABLE: &str = "/Game/Pal/DataTable/UI/DT_LocationUIData.DT_LocationUIData";
 const MAP_BASE_CLASS: &str = "/Game/Pal/Blueprint/UI/UserInterface/Map/WBP_Map_Base.WBP_Map_Base_C";
 const MAP_BODY_CLASS: &str = "/Game/Pal/Blueprint/UI/UserInterface/Map/WBP_Map_Body.WBP_Map_Body_C";
+const MAP_BASE_CLASS_NAME: &str = "WBP_Map_Base_C";
+const MAP_BODY_CLASS_NAME: &str = "WBP_Map_Body_C";
 const ICON_CANVASES: [&str; 3] = ["Canvas_ForIcon_Mask", "Canvas_ForIcon_NoMask", "Canvas_ForIcon_Priority"];
 const WIDGET_FOLDER: &str = "/Game/Pal/Blueprint/UI/UserInterface/Map/";
 // Icon classes the map was seen using, loaded up front so they work before the map is first opened.
@@ -106,6 +108,18 @@ impl IconTable {
     }
 }
 
+/// The object's class or the first of its parent classes with this name.
+fn class_named(object: Obj, name: &str) -> Option<Obj> {
+    let mut current = object.class();
+    while let Some(class) = current {
+        if class.name() == name {
+            return Some(class);
+        }
+        current = ue::super_struct(class);
+    }
+    None
+}
+
 fn soft_path_at(pair: *mut c_void, offset: usize) -> Option<String> {
     let path = unsafe { ue::soft_path(pair.cast::<u8>().add(offset)) };
     (!path.is_empty() && path != "None").then_some(path)
@@ -115,8 +129,6 @@ fn soft_path_at(pair: *mut c_void, offset: usize) -> Option<String> {
 /// IconClassMap at runtime, so this reads the live map widget, and falls back to learning from the
 /// icons already placed on its map bodies.
 pub struct IconClassFinder {
-    map_base_class: Obj,
-    body_class: Obj,
     canvas_offsets: Vec<usize>,
     children_count: Function,
     child_at: Function,
@@ -130,7 +142,7 @@ pub struct IconClassFinder {
 
 impl IconClassFinder {
     pub fn new() -> Result<Self, String> {
-        let map_base_class = ue::load(MAP_BASE_CLASS)?;
+        ue::load(MAP_BASE_CLASS)?;
         let body_class = ue::load(MAP_BODY_CLASS)?;
         let panel = ue::find("/Script/UMG.PanelWidget")?;
         let map_icon = ue::find("/Script/Pal.PalUIWorldMapIcon")?;
@@ -160,8 +172,6 @@ impl IconClassFinder {
             child_at: Function::resolve(panel, "GetChildAt", &["Index"])?,
             location_base: Function::resolve(map_icon, "GetLocationBase", &[])?,
             location_type: Function::resolve(location, "GetType", &[])?,
-            map_base_class,
-            body_class,
             instance: None,
             classes,
             complete: false,
@@ -181,7 +191,7 @@ impl IconClassFinder {
         self.next_try = Instant::now() + RETRY_EVERY;
         let instance = match self.instance.and_then(Weak::get) {
             Some(instance) => instance,
-            None => match ue::find_instance("WBP_Map_Base_C") {
+            None => match ue::find_instance(MAP_BASE_CLASS_NAME) {
                 Some(instance) => {
                     self.instance = Some(Weak::new(instance));
                     instance
@@ -190,9 +200,13 @@ impl IconClassFinder {
             },
         };
 
+        // The engine can unload and reload these widget classes, so they come from the live instance each time.
+        let Some(map_base_class) = class_named(instance, MAP_BASE_CLASS_NAME) else {
+            return false;
+        };
         let before = self.classes.len();
         let mut pairs = Vec::new();
-        if let Ok(value_offset) = ue::map_entries(self.map_base_class, "IconClassMap", instance.raw(), &mut pairs) {
+        if let Ok(value_offset) = ue::map_entries(map_base_class, "IconClassMap", instance.raw(), &mut pairs) {
             for &pair in &pairs {
                 let kind: u8 = unsafe { ue::read_at(pair, 0) };
                 if let Some(class) = Obj::from_raw(unsafe { ue::read_at::<*mut c_void>(pair, value_offset) }) {
@@ -204,7 +218,7 @@ impl IconClassFinder {
             }
         }
         if !self.complete {
-            self.learn_from_bodies(instance);
+            self.learn_from_bodies(instance, map_base_class);
         }
 
         if self.classes.len() == before {
@@ -224,16 +238,16 @@ impl IconClassFinder {
         true
     }
 
-    fn learn_from_bodies(&mut self, instance: Obj) {
+    fn learn_from_bodies(&mut self, instance: Obj, map_base_class: Obj) {
         let mut bodies = Vec::new();
-        let Ok(value_offset) = ue::map_entries(self.map_base_class, "MapBodyMap", instance.raw(), &mut bodies) else {
+        let Ok(value_offset) = ue::map_entries(map_base_class, "MapBodyMap", instance.raw(), &mut bodies) else {
             return;
         };
         for &pair in &bodies {
             let Some(body) = Obj::from_raw(unsafe { ue::read_at::<*mut c_void>(pair, value_offset) }) else {
                 continue;
             };
-            if !ue::is_a(body, self.body_class) {
+            if class_named(body, MAP_BODY_CLASS_NAME).is_none() {
                 continue;
             }
             for &offset in &self.canvas_offsets {
